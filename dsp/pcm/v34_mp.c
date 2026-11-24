@@ -7,6 +7,7 @@
 #include "packed_bits.h"
 #include "memory_region.h"
 
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -163,8 +164,22 @@ enum v34_mp_rate_result v34_mp_select_rates(
 			v34_mp_highest_enabled_rate(enabled, answer_limit);
 	}
 	if (selected.call_to_answer_2400_bps_units == 0 ||
-	    selected.answer_to_call_2400_bps_units == 0)
+	    selected.answer_to_call_2400_bps_units == 0) {
+		/* Rare on real lines and undecodable afterwards without the two
+		 * offers: leave them in the trace. Rates are in 2400-bit/s units. */
+		fprintf(stderr, "V34-MP no common rate: first mask=0x%04x "
+			"call>answer<=%u answer>call<=%u asym=%d; second mask=0x%04x "
+			"call>answer<=%u answer>call<=%u asym=%d\n",
+			(unsigned)first_common->data_rate_capability_mask,
+			(unsigned)first_common->maximum_call_to_answer_rate_2400_bps_units,
+			(unsigned)first_common->maximum_answer_to_call_rate_2400_bps_units,
+			(int)first_common->asymmetric_rates_enabled,
+			(unsigned)second_common->data_rate_capability_mask,
+			(unsigned)second_common->maximum_call_to_answer_rate_2400_bps_units,
+			(unsigned)second_common->maximum_answer_to_call_rate_2400_bps_units,
+			(int)second_common->asymmetric_rates_enabled);
 		return V34_MP_RATE_NO_COMMON_RATE;
+	}
 	*rates = selected;
 	return V34_MP_RATE_OK;
 }
