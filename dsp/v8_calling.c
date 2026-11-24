@@ -153,7 +153,7 @@ static bool calling_is_valid(const struct v8_calling *calling)
 	switch (calling->state) {
 	case V8_CALLING_WAIT_ANSWER_SIGNAL:
 		return !calling->negotiated && calling->qc_bit_index == 0 &&
-		       calling->state_samples < V8_CALLING_ANSWER_TIMEOUT_SAMPLES;
+		       calling->state_samples < calling->answer_timeout_samples;
 	case V8_CALLING_EXCHANGE_MENUS:
 		return !calling->negotiated &&
 		       (!calling->qc_enabled || calling->qc_bit_index ==
@@ -222,10 +222,23 @@ enum v8_calling_result v8_calling_init(
 		    &initialized.joint_menu_detector) != V8_MENU_OK)
 		return V8_CALLING_INVALID_ARGUMENT;
 	initialized.local_menu = *local_menu;
+	initialized.answer_timeout_samples = V8_CALLING_ANSWER_TIMEOUT_SAMPLES;
 	initialized.transmit_bit = 1;
 	if (!calling_is_valid(&initialized))
 		return V8_CALLING_INVALID_ARGUMENT;
 	*calling = initialized;
+	return V8_CALLING_OK;
+}
+
+enum v8_calling_result v8_calling_set_answer_timeout(
+	struct v8_calling *calling, uint32_t samples)
+{
+	if (!calling_is_valid(calling) || samples == 0)
+		return V8_CALLING_INVALID_ARGUMENT;
+	if (calling->state != V8_CALLING_WAIT_ANSWER_SIGNAL ||
+	    calling->state_samples != 0)
+		return V8_CALLING_NOT_READY;
+	calling->answer_timeout_samples = samples;
 	return V8_CALLING_OK;
 }
 
@@ -486,8 +499,8 @@ static enum v8_calling_result process_one(
 				calling,
 				calling->qc_enabled ? V8_CALLING_SEND_QC1 :
 					V8_CALLING_EXCHANGE_MENUS);
-		} else if (calling->state_samples ==
-			   V8_CALLING_ANSWER_TIMEOUT_SAMPLES) {
+		} else if (calling->state_samples >=
+			   calling->answer_timeout_samples) {
 			return fail(
 				calling, V8_CALLING_ANSWER_TIMEOUT);
 		}

@@ -14,6 +14,8 @@
 
 enum {
 	V8_CALLING_MAX_FRAGMENT_SAMPLES = 160,
+	/* Default wait for an answer signal. The datapump replaces it with
+	 * the S7 carrier wait: an answered line may ring on, or answer late. */
 	V8_CALLING_ANSWER_TIMEOUT_SAMPLES =
 		12 * V8_ANSAM_SAMPLE_RATE,
 	V8_CALLING_MENU_TIMEOUT_SAMPLES =
@@ -66,6 +68,7 @@ struct v8_calling {
 	enum v8_calling_state state;
 	enum v8_calling_result terminal_result;
 	uint32_t state_samples;
+	uint32_t answer_timeout_samples;
 	size_t cj_bit_index;
 	size_t qc_bit_index;
 	uint8_t transmit_bit;
@@ -81,6 +84,9 @@ enum v8_calling_result v8_calling_init(
  * Short Phase 2 needs separately admitted retained training. QC_COMPLETE
  * hands off to the remaining short Phase 1; it is not full menu negotiation.
  * Use single-sample processing for an exact QC handoff. */
+/* Replace the wait for an answer signal before any sample is processed. */
+enum v8_calling_result v8_calling_set_answer_timeout(
+	struct v8_calling *calling, uint32_t samples);
 enum v8_calling_result v8_calling_enable_quick_connect(
 	struct v8_calling *calling, const struct v92_qc1_message *request);
 /* After selecting V.34 duplex, its family may own the post-CJ interval.

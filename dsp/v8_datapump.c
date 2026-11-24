@@ -296,6 +296,19 @@ static struct dp *create_v8(
 		free(datapump);
 		return NULL;
 	}
+	if (datapump->caller) {
+		uint64_t wait = datapump_carrier_wait_ticks(modem);
+
+		/* The whole-attempt timer still bounds ringing plus this wait. */
+		if (wait > UINT32_MAX)
+			wait = UINT32_MAX;
+		if (wait > V8_CALLING_ANSWER_TIMEOUT_SAMPLES &&
+		    v8_calling_set_answer_timeout(&datapump->handshake.calling,
+			    (uint32_t)wait) != V8_CALLING_OK) {
+			free(datapump);
+			return NULL;
+		}
+	}
 	datapump->requested_datapump = id;
 	datapump->offered_modulations = offered;
 	if (caller && MODEM_AUTOMODE(modem)) {
