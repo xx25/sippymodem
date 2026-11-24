@@ -13,6 +13,7 @@
 #include "v32/line_startup.h"
 #include "v8_answering.h"
 #include "v8_calling.h"
+#include "voice_detect.h"
 #include "v34_info0.h"
 #include "v34_phase2_info_audio.h"
 #include "v90_datapump.h"
@@ -67,6 +68,7 @@ struct v8_datapump {
 		struct v8_answering answering;
 	} handshake;
 	struct v8_pcm_handoff handoff;
+	struct voice_detect voice;
 	struct v34_phase2_info_audio_receiver info0_receiver;
 	struct v34_info0 peer_info0;
 	uint8_t info0_repetitions;
@@ -308,6 +310,7 @@ static struct dp *create_v8(
 			free(datapump);
 			return NULL;
 		}
+		voice_detect_init(&datapump->voice);
 	}
 	datapump->requested_datapump = id;
 	datapump->offered_modulations = offered;
@@ -546,6 +549,13 @@ static int process_v8_samples(
 				     &role, &duplex) && !duplex)) &&
 			    v8_calling_delegate_phase2_silence(calling) != V8_CALLING_OK)
 				return DPSTAT_ERROR;
+		}
+		/* A person or a recording answered: end the call at once. */
+		if (calling->state == V8_CALLING_WAIT_ANSWER_SIGNAL &&
+		    voice_detect_process(&datapump->voice, receive, (size_t)count)) {
+			modem_note_disconnect(dp->modem, true, "voice answered");
+			memset(transmit, 0, (size_t)count * sizeof(*transmit));
+			return DPSTAT_NOANSWER;
 		}
 		enum v8_calling_result result =
 			v8_calling_process(

@@ -508,6 +508,7 @@ BUILTIN_DATAPUMP_OBJECTS := \
 	$(BUILD_DIR)/g711.o \
 	$(BUILD_DIR)/qam_equalizer.o \
 	$(BUILD_DIR)/datapumps.o \
+	$(BUILD_DIR)/voice_detect.o \
 	$(BUILD_DIR)/baudot.o \
 	$(BUILD_DIR)/baudot_datapump.o \
 	$(BUILD_DIR)/differential_qpsk.o \
@@ -3356,6 +3357,7 @@ FSK_INTEGRATION_TEST_OBJECTS := \
 	$(CRC16_CCITT_FALSE_OBJECT) \
 	$(BUILD_DIR)/qam_equalizer.o \
 	$(BUILD_DIR)/datapumps.o \
+	$(BUILD_DIR)/voice_detect.o \
 	$(BUILD_DIR)/baudot.o \
 	$(BUILD_DIR)/baudot_datapump.o \
 	$(BUILD_DIR)/differential_qpsk.o \
@@ -6428,6 +6430,10 @@ $(BUILD_DIR)/v8_line_conditioner.o: \
 
 $(BUILD_DIR)/v8_menu.o: \
 	$(DSP_SOURCE_DIR)/v8_menu.c | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(BUILD_DIR)/voice_detect.o: \
+	$(DSP_SOURCE_DIR)/voice_detect.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 $(BUILD_DIR)/native_modem_ec_debug.o: ../src/modem_ec.c | $(BUILD_DIR)

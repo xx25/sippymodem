@@ -507,6 +507,8 @@ struct modem {
 	/* First call-end cause survives datapump deletion until the next call.
 	 * Strings are borrowed process-lifetime literals. */
 	const char *disconnect_reason;
+	/* Speech was heard in early media before the call was answered. */
+	bool early_media_voice;
 	const char *disconnect_step;
 	const char *disconnect_phase;
 	unsigned int disconnect_sequence;
