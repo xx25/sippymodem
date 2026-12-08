@@ -1,0 +1,24 @@
+[Unit]
+Description=softmodemd software modem line (%i)
+Wants=network-online.target
+After=network-online.target asterisk.service
+
+[Service]
+Type=simple
+# Run as the mailer's user, or as a user in its group: the socket is 0660.
+User=fidomail
+Group=fidomail
+UMask=0007
+EnvironmentFile=/etc/softmodemd/%i.env
+RuntimeDirectory=softmodemd
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/local/bin/softmodemd --socket /run/softmodemd/%i.sock --name %i
+Restart=always
+RestartSec=3s
+TimeoutStopSec=10s
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
