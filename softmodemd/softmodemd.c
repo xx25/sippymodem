@@ -256,7 +256,8 @@ static void send_registration(struct app *app, bool force)
 	if ((int)status.registration != app->last_reg)
 		logf_("info", "registration %s code=%u", reg_name(status.registration), status.registration_code);
 	app->last_reg = (int)status.registration;
-	send_event(app, "REG state=%s code=%u", reg_name(status.registration), status.registration_code);
+	if (app->client_fd >= 0 && app->hello)
+		send_event(app, "REG state=%s code=%u", reg_name(status.registration), status.registration_code);
 }
 
 static void command(struct app *app, char *text)
@@ -863,8 +864,8 @@ int main(int argc, char **argv)
 		forward_logs(&app);
 		if (now >= app.next_reg_check_ns) {
 			app.next_reg_check_ns = now + 1000000000ull;
-			if (app.client_fd >= 0 && app.hello)
-				send_registration(&app, false);
+			/* Logged with or without a client; sent only to one. */
+			send_registration(&app, false);
 		}
 		flush_out(&app);
 
