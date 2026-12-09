@@ -277,7 +277,8 @@ void sip_media_bridge_trace_media(struct sip_media_bridge *bridge, uint64_t now_
 		"oversized=%" PRIu64 " rx-errors=%" PRIu64 " "
 		"tx-errors=%" PRIu64 " no-remote=%" PRIu64 " "
 		"samples: buffered=%" PRIu64 " played=%" PRIu64 " "
-		"concealed=%" PRIu64 " idle=%" PRIu64 " late=%" PRIu64 "\n",
+		"concealed=%" PRIu64 " idle=%" PRIu64 " late=%" PRIu64 " "
+		"early=%" PRIu64 " ts-restarts=%" PRIu64 "\n",
 		media_codec_name(endpoint->stream->codec),
 		(unsigned)endpoint->stream->receiver.config.payload_type,
 		(unsigned)rtp_endpoint_local_port(endpoint), address,
@@ -287,7 +288,8 @@ void sip_media_bridge_trace_media(struct sip_media_bridge *bridge, uint64_t now_
 		IO(receive_oversized), IO(receive_errors),
 		IO(transmit_errors), IO(transmit_no_remote),
 		RX(samples_buffered), RX(samples_played), RX(samples_concealed),
-		RX(samples_idle), RX(late_samples));
+		RX(samples_idle), RX(late_samples), RX(early_samples),
+		RX(timestamp_restarts));
 #undef IO
 #undef RX
 	bridge->trace_started = true;

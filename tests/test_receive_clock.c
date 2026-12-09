@@ -154,6 +154,30 @@ static bool boundaries(void)
 	return true;
 }
 
+static bool restarted_stream(void)
+{
+	struct receive_clock clock;
+	CHECK(receive_clock_init(&clock, 80, 8000, 480, 4) &&
+	      receive_clock_take(&clock, 0) == FRAME_CLOCK_OK, "clock failed to seed");
+	struct rtp_playout_status status = { .stream_active = true, .ssrc = 1, .generation = 1,
+		.source_timestamp = 80, .clock_lead_samples = 480 };
+	CHECK(receive_clock_observe(&clock, &status) &&
+	      receive_clock_take(&clock, 10000000) == FRAME_CLOCK_OK, "initial observation failed");
+	status.source_timestamp += 80;
+	status.clock_lead_samples = 880;
+	CHECK(receive_clock_observe(&clock, &status) && clock.frames.interval_ns != 10000000,
+	      "frequency observation failed");
+	/* A followed timestamp base change keeps its SSRC. The lead buffered on
+	 * the new base says nothing about drift measured on the old one. */
+	status.generation++;
+	status.source_timestamp = UINT32_C(1986397984);
+	status.clock_lead_samples = 0;
+	CHECK(receive_clock_observe(&clock, &status) && clock.frames.interval_ns == 10000000 &&
+	      clock.integral == 0 && clock.phase_sum == 0,
+	      "a stream restarted under its SSRC kept the retired frequency");
+	return true;
+}
+
 static bool accepted_source_time(void)
 {
 	struct rtp_jitter_slot slots[16];
@@ -191,7 +215,7 @@ static bool accepted_source_time(void)
 
 int main(void)
 {
-	if (!boundaries() || !accepted_source_time()) return 1;
+	if (!boundaries() || !restarted_stream() || !accepted_source_time()) return 1;
 	puts("[       OK ] receive clock bounds and epochs");
 	const int offsets[] = { 0, -50, 50, -100, 100, -500, 500, -1000, 1000 };
 	for (size_t i = 0; i < ARRAY_LENGTH(offsets); ++i) {

@@ -9,6 +9,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+enum {
+	/* Fresh packets in a row that must agree on a new timestamp base before
+	 * a same-SSRC stream is restarted on it. Each further restart doubles
+	 * the requirement, up to the maximum, until one whole window has been
+	 * buffered again, so that a source alternating between two bases
+	 * cannot restart the stream on every short run. */
+	RTP_RECEIVER_REBASE_PACKETS = 5,
+	RTP_RECEIVER_REBASE_PACKETS_MAX = 20,
+	/* A packet up to this many sequence numbers behind the newest was
+	 * reordered or duplicated and says nothing about the base (RFC 3550
+	 * appendix A.1 draws the same line). */
+	RTP_RECEIVER_MAX_MISORDER = 100,
+};
+
 struct rtp_jitter_slot {
 	uint32_t timestamp;
 	uint8_t octet;
@@ -27,6 +41,7 @@ struct rtp_receiver_stats {
 	uint64_t malformed_packets;
 	uint64_t unexpected_payloads;
 	uint64_t ssrc_restarts;
+	uint64_t timestamp_restarts;
 	uint64_t sequence_gaps;
 	uint64_t sequence_duplicates;
 	uint64_t sequence_out_of_order;
@@ -55,6 +70,17 @@ struct rtp_receiver {
 	uint32_t buffered_timestamp;
 	size_t source_packet_samples;
 	size_t clock_pending_samples;
+	/* Counts stream starts: the first packet, a new SSRC and a followed
+	 * timestamp base change alike. Never reset while the storage lives. */
+	uint32_t generation;
+	/* First timestamp of the latest fresh packet of the current timeline,
+	 * buffered or dropped. */
+	uint32_t fresh_timestamp;
+	bool rebase_active;
+	uint32_t rebase_timestamp;
+	unsigned rebase_packets;
+	unsigned rebase_threshold;
+	size_t rebase_settle_samples;
 };
 
 enum rtp_receive_result {
@@ -79,6 +105,8 @@ struct rtp_playout_status {
 	bool gap;
 	bool starts_with_gap;
 	uint32_t ssrc;
+	/* Changes whenever the stream restarts, also under an unchanged SSRC. */
+	uint32_t generation;
 	uint32_t timestamp;
 	uint32_t partial_timestamp;
 	/* Highest successfully buffered source time; playout/concealment never
@@ -101,6 +129,13 @@ void rtp_receiver_reset(
 void rtp_receiver_restart(
 	struct rtp_receiver *receiver);
 
+/* A packet outside the window is dropped as late or early. A stream that
+ * moves to another timestamp base under an unchanged SSRC is followed instead:
+ * once RTP_RECEIVER_REBASE_PACKETS fresh packets in a row lie on the new base,
+ * the stream restarts on the last of them. Timestamps that keep moving
+ * forward behind playout are overdue, not moved, and stay dropped. A change
+ * that also sets the sequence numbers back by RTP_RECEIVER_MAX_MISORDER or
+ * less is seen only once they pass the old ones. */
 enum rtp_receive_result rtp_receiver_push(
 	struct rtp_receiver *receiver,
 	const struct rtp_packet_view *packet);

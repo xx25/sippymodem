@@ -32,6 +32,7 @@ struct modem_host {
 	bool remote_time_valid;
 	bool remote_stream_valid;
 	uint32_t remote_ssrc;
+	uint32_t remote_generation;
 	bool remote_partial_active;
 	uint64_t remote_partial_start_ns;
 	uint32_t remote_partial_timestamp;
@@ -236,11 +237,13 @@ static void synchronize_remote_stream(struct modem_host *host, uint64_t now_ns)
 	struct rtp_playout_status status = sip_session_playout_status(host->session);
 
 	if (status.stream_active &&
-	    (!host->remote_stream_valid || host->remote_ssrc != status.ssrc)) {
+	    (!host->remote_stream_valid || host->remote_ssrc != status.ssrc ||
+	     host->remote_generation != status.generation)) {
 		host->remote_frames_pending = 0;
 		host->remote_partial_active = false;
 		host->remote_stream_valid = true;
 		host->remote_ssrc = status.ssrc;
+		host->remote_generation = status.generation;
 	}
 	if (status.partial_samples == 0) {
 		host->remote_partial_active = false;

@@ -17,7 +17,7 @@ struct receive_clock {
 	unsigned sample_rate;
 	double integral, phase[4], phase_sum;
 	unsigned phase_cursor;
-	uint32_t ssrc, source_timestamp;
+	uint32_t ssrc, generation, source_timestamp;
 	bool source_valid, catching_up, failed;
 };
 
@@ -29,8 +29,9 @@ void receive_clock_reset(struct receive_clock *clock);
 enum frame_clock_result receive_clock_take(struct receive_clock *clock, uint64_t now_ns);
 uint64_t receive_clock_wait_ns(const struct receive_clock *clock, uint64_t now_ns);
 /* Call after each processed frame. Only new accepted source time updates the
- * loop; missing input holds the last rate. A new SSRC resets frequency, not
- * pacing credit. False means the next deadline is unrepresentable. */
+ * loop; missing input holds the last rate. A restarted stream (a new SSRC or
+ * a followed timestamp base change) resets frequency, not pacing credit.
+ * False means the next deadline is unrepresentable. */
 bool receive_clock_observe(struct receive_clock *clock, const struct rtp_playout_status *status);
 
 #endif

@@ -470,6 +470,368 @@ static bool test_partial_clock_padding_preserves_provenance(void)
 	return true;
 }
 
+enum {
+	REBASE_FRAME = 160,
+	/* The production window: 640 samples of prefill and a 2 s backlog. */
+	REBASE_WINDOW = 16640,
+	REBASE_PREFILL = 640,
+	REBASE_SMALL_WINDOW = 8 * REBASE_FRAME,
+};
+
+static bool init_window(struct rtp_receiver *receiver,
+			struct rtp_jitter_slot *slots, size_t slot_count,
+			size_t prefill_samples)
+{
+	const struct rtp_receiver_config config = {
+		.payload_type = TEST_PAYLOAD_TYPE,
+		.silence_octet = TEST_SILENCE,
+		.prefill_samples = prefill_samples,
+	};
+
+	return rtp_receiver_init(receiver, &config, slots, slot_count);
+}
+
+static enum rtp_receive_result push_frame(struct rtp_receiver *receiver,
+	uint16_t sequence, uint32_t timestamp, uint8_t fill)
+{
+	uint8_t payload[REBASE_FRAME];
+	struct rtp_packet_view packet;
+
+	memset(payload, fill, sizeof(payload));
+	packet = packet_view(7, sequence, timestamp, payload, sizeof(payload));
+	return rtp_receiver_push(receiver, &packet);
+}
+
+static bool test_timestamp_rebase_follows_a_captured_call(void)
+{
+	/* The first two seconds of a call a PBX relayed from a provider gateway,
+	 * as captured: one SSRC, sequence numbers in order, 20 ms packets, and a
+	 * timestamp base that leaves for four packets, returns for four, pauses
+	 * for 22 packet times and then leaves for good. The marker bits that
+	 * announced each switch were lost in the relay. Playout is paced, one
+	 * frame per packet time. */
+	static struct rtp_jitter_slot slots[REBASE_WINDOW];
+	const uint32_t far_base = UINT32_C(1986397984);
+	struct rtp_receiver receiver;
+	uint8_t output[REBASE_FRAME];
+	uint16_t sequence = 3834;
+
+	CHECK(init_window(&receiver, slots, REBASE_WINDOW, REBASE_PREFILL),
+	      "receiver init failed");
+	for (unsigned int tick = 0; tick < 100; ++tick) {
+		bool far = (tick >= 7 && tick < 11) || tick >= 37;
+		bool rejected = (tick >= 7 && tick < 11) || (tick >= 37 && tick < 41);
+
+		if (tick < 15 || tick >= 37) {
+			uint32_t timestamp = far ?
+				far_base + (tick - 7) * REBASE_FRAME :
+				(tick + 1) * REBASE_FRAME;
+
+			CHECK(push_frame(&receiver, sequence++, timestamp, (uint8_t)tick) ==
+				      (rejected ? RTP_RECEIVE_TOO_EARLY : RTP_RECEIVE_ACCEPTED),
+			      "packet time %u was %s", tick,
+			      rejected ? "accepted" : "rejected");
+			size_t credit = rtp_receiver_take_clock_frames(&receiver, REBASE_FRAME);
+
+			CHECK(rejected ? credit == 0 : tick < 41 || credit == 1,
+			      "packet time %u gave %zu frames of clock credit", tick, credit);
+		}
+		CHECK(rtp_receiver_play(&receiver, output, NULL, sizeof(output), NULL),
+		      "playout failed");
+	}
+	CHECK(receiver.stats.timestamp_restarts == 1 && receiver.stats.ssrc_restarts == 0 &&
+	      receiver.generation == 2 && receiver.stats.late_samples == 0 &&
+	      receiver.stats.early_samples == 8 * REBASE_FRAME,
+	      "the stream restarted %llu times and dropped %llu early samples",
+	      (unsigned long long)receiver.stats.timestamp_restarts,
+	      (unsigned long long)receiver.stats.early_samples);
+	/* The restart re-arms the prefill, four frames here. */
+	CHECK(output[0] == 95 && output[REBASE_FRAME - 1] == 95,
+	      "audio of the final base did not reach playout");
+	return true;
+}
+
+static bool test_timestamp_rebase_ignores_jitter(void)
+{
+	static struct rtp_jitter_slot slots[REBASE_WINDOW];
+	const uint32_t far_base = UINT32_C(1986397984);
+	struct rtp_receiver receiver;
+	uint8_t output[REBASE_FRAME];
+
+	CHECK(init_window(&receiver, slots, REBASE_WINDOW, REBASE_PREFILL),
+	      "receiver init failed");
+	/* A 400 ms delivery stall under paced playout, then the stalled packets
+	 * in one burst: the overdue ones continue the buffered timeline. */
+	for (unsigned int tick = 0; tick < 40; ++tick) {
+		CHECK(tick >= 20 || push_frame(&receiver, (uint16_t)tick,
+			      (tick + 1) * REBASE_FRAME, 1) == RTP_RECEIVE_ACCEPTED,
+		      "steady packet %u was rejected", tick);
+		CHECK(rtp_receiver_play(&receiver, output, NULL, sizeof(output), NULL),
+		      "playout failed");
+	}
+	for (unsigned int tick = 20; tick <= 40; ++tick)
+		CHECK(push_frame(&receiver, (uint16_t)tick, (tick + 1) * REBASE_FRAME, 2) ==
+			      (tick < 36 ? RTP_RECEIVE_LATE : RTP_RECEIVE_ACCEPTED),
+		      "burst packet %u took the wrong path", tick);
+	CHECK(receiver.stats.timestamp_restarts == 0 && receiver.generation == 1 &&
+	      !receiver.rebase_active, "a delayed burst restarted the stream");
+	/* Delayed copies from elsewhere carry sequence numbers already passed. */
+	for (unsigned int index = 0; index < 10; ++index)
+		CHECK(push_frame(&receiver, (uint16_t)index,
+				 far_base + index * REBASE_FRAME, 3) == RTP_RECEIVE_TOO_EARLY,
+		      "stale packet %u was accepted", index);
+	CHECK(receiver.stats.timestamp_restarts == 0 && !receiver.rebase_active,
+	      "stale sequence numbers restarted the stream");
+	/* Four packets on another base, one on the current base, four more:
+	 * the current base is alive. The fifth in a row decides. */
+	for (unsigned int index = 0; index < 9; ++index)
+		CHECK(push_frame(&receiver, (uint16_t)(41 + index),
+				 index == 4 ? 42 * REBASE_FRAME : far_base + index * REBASE_FRAME,
+				 4) == (index == 4 ? RTP_RECEIVE_ACCEPTED : RTP_RECEIVE_TOO_EARLY),
+		      "interleaved packet %u took the wrong path", index);
+	CHECK(receiver.stats.timestamp_restarts == 0 && receiver.rebase_packets == 4,
+	      "a run interrupted by the current base restarted the stream");
+	/* An overdue packet of the current base ends a run as well: playout has
+	 * run ten frames past the last packet when it arrives. */
+	for (unsigned int index = 0; index < 10; ++index)
+		CHECK(rtp_receiver_play(&receiver, output, NULL, sizeof(output), NULL),
+		      "playout failed");
+	CHECK(push_frame(&receiver, 50, 43 * REBASE_FRAME, 5) == RTP_RECEIVE_LATE &&
+	      !receiver.rebase_active && receiver.rebase_packets == 0,
+	      "an overdue packet of the current base did not end the run");
+	for (unsigned int index = 0; index < 4; ++index)
+		CHECK(push_frame(&receiver, (uint16_t)(51 + index),
+				 far_base + (9 + index) * REBASE_FRAME, 5) == RTP_RECEIVE_TOO_EARLY,
+		      "packet %u after an overdue one was accepted", index);
+	CHECK(receiver.stats.timestamp_restarts == 0 && receiver.rebase_packets == 4,
+	      "a run interrupted by an overdue packet restarted the stream");
+	CHECK(push_frame(&receiver, 55, far_base + 13 * REBASE_FRAME, 6) ==
+		      RTP_RECEIVE_ACCEPTED && receiver.stats.timestamp_restarts == 1 &&
+	      receiver.play_timestamp == far_base + 13 * REBASE_FRAME,
+	      "five fresh packets in a row did not move the stream");
+	/* Straight back to the first base, which kept counting meanwhile: the
+	 * packet the stream restarted on is the one these fall behind. */
+	for (unsigned int index = 0; index < 10; ++index)
+		CHECK(push_frame(&receiver, (uint16_t)(56 + index), (60 + index) * REBASE_FRAME,
+				 7) == (index < 9 ? RTP_RECEIVE_LATE : RTP_RECEIVE_ACCEPTED),
+		      "packet %u back on the first base took the wrong path", index);
+	CHECK(receiver.stats.timestamp_restarts == 2 &&
+	      receiver.play_timestamp == 69 * REBASE_FRAME,
+	      "a return to the first base was not followed");
+	return true;
+}
+
+static bool test_timestamp_rebase_evidence_boundaries(void)
+{
+	struct rtp_jitter_slot slots[REBASE_SMALL_WINDOW];
+	const uint32_t far_base = UINT32_C(1986397984);
+	struct rtp_receiver receiver;
+	uint8_t output[REBASE_FRAME];
+
+	/* Ten frames numbered from 1000; playout ends four frames behind. */
+	CHECK(init_window(&receiver, slots, REBASE_SMALL_WINDOW, 0), "receiver init failed");
+	for (unsigned int index = 0; index < 10; ++index)
+		CHECK(push_frame(&receiver, (uint16_t)(1000 + index), index * REBASE_FRAME, 1) ==
+			      RTP_RECEIVE_ACCEPTED &&
+		      (index < 4 || rtp_receiver_play(&receiver, output, NULL, sizeof(output), NULL)),
+		      "steady packet %u failed", index);
+	CHECK(receiver.play_timestamp == 6 * REBASE_FRAME, "fixture playout is misplaced");
+	/* A hundred numbers behind the newest is a reordered packet, one more
+	 * is a sender that started its numbering again. */
+	CHECK(push_frame(&receiver, 1009 - RTP_RECEIVER_MAX_MISORDER, far_base, 2) ==
+		      RTP_RECEIVE_TOO_EARLY && receiver.rebase_packets == 0 &&
+	      push_frame(&receiver, 1008 - RTP_RECEIVER_MAX_MISORDER, far_base + REBASE_FRAME,
+			 2) == RTP_RECEIVE_TOO_EARLY && receiver.rebase_packets == 1,
+	      "the reordering limit is misplaced");
+	/* A packet that reaches into the window belongs to the current base. */
+	CHECK(push_frame(&receiver, 1010, 6 * REBASE_FRAME - REBASE_FRAME / 2, 3) ==
+		      RTP_RECEIVE_ACCEPTED && !receiver.rebase_active &&
+	      receiver.rebase_packets == 0, "a partly overdue packet was taken for another base");
+	/* Overdue packets after ten more frames of playout. A repeated timestamp
+	 * has not gone back; an earlier one has. */
+	for (unsigned int index = 0; index < 10; ++index)
+		CHECK(rtp_receiver_play(&receiver, output, NULL, sizeof(output), NULL),
+		      "playout failed");
+	CHECK(push_frame(&receiver, 1011, 10 * REBASE_FRAME, 4) == RTP_RECEIVE_LATE &&
+	      push_frame(&receiver, 1012, 10 * REBASE_FRAME, 4) == RTP_RECEIVE_LATE &&
+	      !receiver.rebase_active && receiver.rebase_packets == 0,
+	      "a repeated timestamp was taken for another base");
+	CHECK(push_frame(&receiver, 1013, 9 * REBASE_FRAME, 4) == RTP_RECEIVE_LATE &&
+	      receiver.rebase_active && receiver.rebase_packets == 1 &&
+	      receiver.stats.timestamp_restarts == 0,
+	      "a timestamp that went back was not counted");
+	return true;
+}
+
+/* Steady packets, then nothing for stall packet times while paced playout
+ * runs on, then every stalled packet at once and steady packets again. */
+static bool overdue_burst_is_dropped(struct rtp_jitter_slot *slots, size_t slot_count,
+				     size_t prefill_samples, unsigned int stall)
+{
+	struct rtp_receiver receiver;
+	uint8_t output[REBASE_FRAME];
+	unsigned int late = 0;
+
+	CHECK(init_window(&receiver, slots, slot_count, prefill_samples),
+	      "receiver init failed");
+	for (unsigned int tick = 0; tick < 30 + stall + 20; ++tick) {
+		if (tick == 30 + stall)
+			for (unsigned int owed = 30; owed < tick; ++owed)
+				late += push_frame(&receiver, (uint16_t)owed,
+					(owed + 1) * REBASE_FRAME, 1) == RTP_RECEIVE_LATE;
+		CHECK(tick >= 30 && tick < 30 + stall ? true :
+			      push_frame(&receiver, (uint16_t)tick, (tick + 1) * REBASE_FRAME,
+					 1) == RTP_RECEIVE_ACCEPTED,
+		      "live packet %u was rejected after a %u-packet stall", tick, stall);
+		CHECK(rtp_receiver_play(&receiver, output, NULL, sizeof(output), NULL),
+		      "playout failed");
+	}
+	CHECK(receiver.stats.timestamp_restarts == 0 && receiver.generation == 1 &&
+	      late >= stall - prefill_samples / REBASE_FRAME - 1 && output[0] == 1,
+	      "a %u-packet stall restarted the stream %llu times (%u overdue)", stall,
+	      (unsigned long long)receiver.stats.timestamp_restarts, late);
+	return true;
+}
+
+static bool test_timestamp_rebase_ignores_overdue_bursts(void)
+{
+	static struct rtp_jitter_slot slots[REBASE_WINDOW];
+	static const unsigned int stalls[] = { 10, 104, 110, 150, 250 };
+	static const unsigned int short_stalls[] = { 5, 10, 30, 60 };
+	struct rtp_receiver receiver;
+	uint8_t output[REBASE_FRAME];
+
+	/* Past one window the overdue packets lie further from the last buffered
+	 * timestamp than any jitter allows, yet they still only move forward. */
+	for (size_t index = 0; index < ARRAY_LENGTH(stalls); ++index)
+		CHECK(overdue_burst_is_dropped(slots, REBASE_WINDOW, REBASE_PREFILL,
+					       stalls[index]), "production window failed");
+	/* The window without a remote clock is five frames and no prefill. */
+	for (size_t index = 0; index < ARRAY_LENGTH(short_stalls); ++index)
+		CHECK(overdue_burst_is_dropped(slots, 5 * REBASE_FRAME, 0,
+					       short_stalls[index]), "small window failed");
+
+	/* Fresh packets that agree on nothing: five timestamps far from the
+	 * stream and from one another. Empty packets carry no audio to follow. */
+	CHECK(init_window(&receiver, slots, REBASE_SMALL_WINDOW, 0), "receiver init failed");
+	for (unsigned int tick = 0; tick < 4; ++tick)
+		CHECK(push_frame(&receiver, (uint16_t)tick, tick * REBASE_FRAME, 1) ==
+			      RTP_RECEIVE_ACCEPTED &&
+		      rtp_receiver_play(&receiver, output, NULL, sizeof(output), NULL),
+		      "steady packet %u failed", tick);
+	for (unsigned int index = 0; index < 10; ++index)
+		CHECK(push_frame(&receiver, (uint16_t)(4 + index),
+				 (index + 1) * UINT32_C(100000000), 2) == RTP_RECEIVE_TOO_EARLY,
+		      "scattered packet %u was accepted", index);
+	CHECK(receiver.stats.timestamp_restarts == 0 && receiver.rebase_packets == 1,
+	      "scattered timestamps restarted the stream");
+	for (unsigned int index = 0; index < 10; ++index) {
+		struct rtp_packet_view empty = packet_view(7, (uint16_t)(14 + index),
+			UINT32_C(1500000000) + index * REBASE_FRAME, NULL, 0);
+
+		CHECK(rtp_receiver_push(&receiver, &empty) == RTP_RECEIVE_ACCEPTED,
+		      "empty packet %u was rejected", index);
+	}
+	CHECK(receiver.stats.timestamp_restarts == 0 && receiver.generation == 1,
+	      "empty packets restarted the stream");
+	return true;
+}
+
+/* Pushes count paced frames of one stream. The first rejected of them must
+ * be dropped with the expected result, the others accepted. */
+static bool run_frames(struct rtp_receiver *receiver, uint16_t *sequence,
+	uint32_t *timestamp, unsigned int count, unsigned int rejected,
+	enum rtp_receive_result expected, uint8_t *output)
+{
+	for (unsigned int index = 0; index < count; ++index) {
+		enum rtp_receive_result result =
+			push_frame(receiver, (*sequence)++, *timestamp, 6);
+
+		CHECK(result == (index >= rejected ? RTP_RECEIVE_ACCEPTED : expected),
+		      "packet %u of the run returned %d", index, (int)result);
+		*timestamp += REBASE_FRAME;
+		CHECK(rtp_receiver_play(receiver, output, NULL, REBASE_FRAME, NULL),
+		      "playout failed");
+	}
+	return true;
+}
+
+static bool test_timestamp_rebase_backs_off_and_wraps(void)
+{
+	struct rtp_jitter_slot slots[REBASE_SMALL_WINDOW];
+	struct rtp_receiver receiver;
+	uint8_t output[REBASE_FRAME];
+	uint16_t sequence = 65520;
+	uint32_t timestamp = 1000000;
+
+	CHECK(init_window(&receiver, slots, REBASE_SMALL_WINDOW, 0), "receiver init failed");
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 8, 0, RTP_RECEIVE_ACCEPTED, output) &&
+	      rtp_receiver_playout_status(&receiver, REBASE_FRAME).generation == 1,
+	      "first base failed");
+	/* Back by half a window: too far to buffer, close enough to pass for an
+	 * overdue packet were it not behind the packet before it. */
+	timestamp -= REBASE_SMALL_WINDOW / 2 + REBASE_FRAME;
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 5, 4, RTP_RECEIVE_LATE, output) &&
+	      receiver.stats.timestamp_restarts == 1 &&
+	      rtp_receiver_playout_status(&receiver, REBASE_FRAME).generation == 2 &&
+	      receiver.rebase_threshold == 2 * RTP_RECEIVER_REBASE_PACKETS,
+	      "a short backward base change was not followed");
+	/* A second change straight away needs twice the evidence. Its sequence
+	 * numbers wrap on the way. */
+	timestamp = 500000;
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 10, 9, RTP_RECEIVE_LATE, output) &&
+	      receiver.stats.timestamp_restarts == 2 && sequence == 7 &&
+	      receiver.rebase_threshold == RTP_RECEIVER_REBASE_PACKETS_MAX,
+	      "repeated base change did not back off");
+	/* The requirement stops doubling at its maximum. */
+	timestamp += UINT32_C(2000000000);
+	CHECK(run_frames(&receiver, &sequence, &timestamp, RTP_RECEIVER_REBASE_PACKETS_MAX,
+			 RTP_RECEIVER_REBASE_PACKETS_MAX - 1, RTP_RECEIVE_TOO_EARLY, output) &&
+	      receiver.stats.timestamp_restarts == 3 &&
+	      receiver.rebase_threshold == RTP_RECEIVER_REBASE_PACKETS_MAX,
+	      "the backoff passed its maximum");
+	/* One whole window of buffered audio settles the stream again. */
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 6, 0, RTP_RECEIVE_ACCEPTED, output) &&
+	      receiver.rebase_threshold == RTP_RECEIVER_REBASE_PACKETS_MAX &&
+	      run_frames(&receiver, &sequence, &timestamp, 1, 0, RTP_RECEIVE_ACCEPTED, output) &&
+	      receiver.rebase_threshold == RTP_RECEIVER_REBASE_PACKETS &&
+	      receiver.rebase_settle_samples == 0, "the backoff did not settle after one window");
+	/* A base whose timestamps wrap during the run. */
+	timestamp = UINT32_MAX - 2 * REBASE_FRAME + 1;
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 7, 4, RTP_RECEIVE_LATE, output) &&
+	      receiver.stats.timestamp_restarts == 4 && receiver.stats.ssrc_restarts == 0 &&
+	      receiver.play_timestamp == 5 * REBASE_FRAME && output[0] == 6 &&
+	      receiver.rebase_threshold == 2 * RTP_RECEIVER_REBASE_PACKETS,
+	      "timestamp wrap broke the restart");
+	/* A sender that restarts its numbering with its timestamps is followed
+	 * as soon; one whose new numbers trail by little has to pass the old. */
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 3, 0, RTP_RECEIVE_ACCEPTED, output),
+	      "wrapped base rejected");
+	timestamp += UINT32_C(1000000000);
+	sequence -= 1000;
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 10, 9, RTP_RECEIVE_TOO_EARLY, output) &&
+	      receiver.stats.timestamp_restarts == 5, "renumbered base change was not followed");
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 7, 0, RTP_RECEIVE_ACCEPTED, output) &&
+	      receiver.rebase_threshold == RTP_RECEIVER_REBASE_PACKETS, "renumbered base rejected");
+	timestamp += UINT32_C(1000000000);
+	sequence -= 50;
+	CHECK(run_frames(&receiver, &sequence, &timestamp, 55, 54, RTP_RECEIVE_TOO_EARLY, output) &&
+	      receiver.stats.timestamp_restarts == 6,
+	      "a base change numbered just behind the old one was mishandled");
+	/* Another source owes nothing for this one's changes. */
+	{
+		struct rtp_packet_view other = packet_view(8, 1, 0, output, sizeof(output));
+
+		CHECK(rtp_receiver_push(&receiver, &other) == RTP_RECEIVE_ACCEPTED &&
+		      receiver.stats.ssrc_restarts == 1 &&
+		      receiver.rebase_threshold == RTP_RECEIVER_REBASE_PACKETS &&
+		      receiver.rebase_settle_samples == 0 &&
+		      rtp_receiver_playout_status(&receiver, REBASE_FRAME).generation == 8,
+		      "a new SSRC inherited the backoff");
+	}
+	return true;
+}
+
 struct test_case {
 	const char *name;
 	bool (*run)(void);
@@ -492,6 +854,15 @@ int main(void)
 		  test_remote_clock_preserves_time_through_repeated_loss },
 		{ "playout gap cursor", test_playout_gap_cursor },
 		{ "partial clock padding", test_partial_clock_padding_preserves_provenance },
+		{ "timestamp base change of a captured call",
+		  test_timestamp_rebase_follows_a_captured_call },
+		{ "timestamp base change and jitter", test_timestamp_rebase_ignores_jitter },
+		{ "timestamp base change and overdue bursts",
+		  test_timestamp_rebase_ignores_overdue_bursts },
+		{ "timestamp base change evidence boundaries",
+		  test_timestamp_rebase_evidence_boundaries },
+		{ "timestamp base change backoff and wrap",
+		  test_timestamp_rebase_backs_off_and_wraps },
 	};
 	unsigned int failures = 0;
 

@@ -32,6 +32,89 @@ static void start_stream(struct rtp_receiver *receiver,
 	receiver->buffered_timestamp = packet->header.timestamp;
 	receiver->source_packet_samples = 0;
 	receiver->clock_pending_samples = 0;
+	receiver->generation++;
+	receiver->fresh_timestamp = packet->header.timestamp;
+	receiver->rebase_active = false;
+	receiver->rebase_packets = 0;
+}
+
+static void settle_rebase(struct rtp_receiver *receiver)
+{
+	receiver->rebase_active = false;
+	receiver->rebase_packets = 0;
+	receiver->rebase_threshold = RTP_RECEIVER_REBASE_PACKETS;
+	receiver->rebase_settle_samples = 0;
+}
+
+static bool timestamps_are_apart(const struct rtp_receiver *receiver,
+				 uint32_t left, uint32_t right)
+{
+	int32_t distance = (int32_t)(left - right);
+
+	/* slot_count fits int32_t; INT32_MIN is apart from everything. */
+	return distance >= (int32_t)receiver->slot_count ||
+	       distance <= -(int32_t)receiver->slot_count;
+}
+
+/* Some gateways switch the timestamp base of a running stream and keep the
+ * SSRC, and a relay in between can drop the marker bit that announced it.
+ * Without a restart every later sample is late or early forever.
+ *
+ * Only fresh packets are evidence (see sequence_is_fresh), and only while
+ * they lie wholly outside the window. Behind playout, a change shows as
+ * a timestamp that went back while the sequence went forward; an overdue
+ * burst, however long, only ever moves forward and is left to be dropped.
+ * Ahead of the window it shows as a distance of a whole window or more from
+ * the last buffered timestamp; packets that merely overflow a full window
+ * continue that timestamp and are left alone too. Later packets must stay
+ * within one window of the one before, and any fresh packet of the current
+ * timeline, playable or overdue, ends the run. Returns true after a restart. */
+static bool follow_rebase(struct rtp_receiver *receiver,
+			  const struct rtp_packet_view *packet)
+{
+	uint32_t first = packet->header.timestamp;
+	uint32_t end = first + (uint32_t)packet->payload_size;
+	bool late = timestamp_is_before(end - 1, receiver->play_timestamp);
+	bool early = !timestamp_is_before(first, receiver->play_timestamp) &&
+		     first - receiver->play_timestamp >= receiver->slot_count;
+	bool continues = receiver->rebase_active &&
+		!timestamps_are_apart(receiver, first, receiver->rebase_timestamp);
+	bool moved = late ?
+		timestamp_is_before(first, receiver->fresh_timestamp) :
+		timestamps_are_apart(receiver, first, receiver->buffered_timestamp);
+
+	if ((!late && !early) || (!continues && !moved)) {
+		/* A packet of the current timeline, playable or not. */
+		receiver->fresh_timestamp = first;
+		receiver->rebase_active = false;
+		receiver->rebase_packets = 0;
+		return false;
+	}
+	if (!continues)
+		receiver->rebase_packets = 0;
+	receiver->rebase_active = true;
+	receiver->rebase_timestamp = end;
+	if (++receiver->rebase_packets < receiver->rebase_threshold)
+		return false;
+
+	unsigned threshold = receiver->rebase_threshold * 2;
+
+	receiver->stats.timestamp_restarts++;
+	start_stream(receiver, packet);
+	receiver->rebase_threshold = threshold < RTP_RECEIVER_REBASE_PACKETS_MAX ?
+		threshold : RTP_RECEIVER_REBASE_PACKETS_MAX;
+	receiver->rebase_settle_samples = receiver->slot_count;
+	return true;
+}
+
+/* Ahead of every sequence number seen, or so far behind them that the sender
+ * must have restarted its numbering: a reordered packet trails by little. */
+static bool sequence_is_fresh(const struct rtp_receiver *receiver,
+			      uint16_t sequence)
+{
+	return receiver->sequence_valid &&
+	       (uint16_t)(receiver->highest_sequence - sequence) >
+		       RTP_RECEIVER_MAX_MISORDER;
 }
 
 static void note_sequence(struct rtp_receiver *receiver,
@@ -73,6 +156,7 @@ bool rtp_receiver_init(
 	receiver->slots = slots;
 	receiver->slot_count = slot_count;
 	receiver->config = *config;
+	receiver->rebase_threshold = RTP_RECEIVER_REBASE_PACKETS;
 	clear_slots(receiver);
 	return true;
 }
@@ -95,6 +179,7 @@ void rtp_receiver_restart(
 	receiver->buffered_timestamp = 0;
 	receiver->source_packet_samples = 0;
 	receiver->clock_pending_samples = 0;
+	settle_rebase(receiver);
 }
 
 void rtp_receiver_reset(
@@ -115,6 +200,7 @@ enum rtp_receive_result rtp_receiver_push(
 	bool late = false;
 	bool early = false;
 	uint32_t buffered_end = 0;
+	size_t buffered_samples = 0;
 
 	if (receiver == NULL || receiver->slots == NULL || packet == NULL ||
 	    (packet->payload == NULL && packet->payload_size != 0) ||
@@ -126,11 +212,16 @@ enum rtp_receive_result rtp_receiver_push(
 		receiver->stats.unexpected_payloads++;
 		return RTP_RECEIVE_UNEXPECTED_PAYLOAD;
 	}
-	if (!receiver->stream_active)
+	if (!receiver->stream_active) {
 		start_stream(receiver, packet);
-	else if (receiver->ssrc != packet->header.ssrc) {
+		settle_rebase(receiver);
+	} else if (receiver->ssrc != packet->header.ssrc) {
 		receiver->stats.ssrc_restarts++;
 		start_stream(receiver, packet);
+		settle_rebase(receiver);
+	} else if (packet->payload_size != 0 &&
+		   sequence_is_fresh(receiver, packet->header.sequence)) {
+		(void)follow_rebase(receiver, packet);
 	}
 	note_sequence(receiver, packet->header.sequence);
 
@@ -161,8 +252,16 @@ enum rtp_receive_result rtp_receiver_push(
 		slot->octet = packet->payload[index];
 		slot->occupied = true;
 		receiver->stats.samples_buffered++;
+		buffered_samples++;
 		buffered = true;
 		buffered_end = timestamp + 1;
+	}
+	if (receiver->rebase_settle_samples != 0) {
+		receiver->rebase_settle_samples -=
+			buffered_samples < receiver->rebase_settle_samples ?
+			buffered_samples : receiver->rebase_settle_samples;
+		if (receiver->rebase_settle_samples == 0)
+			receiver->rebase_threshold = RTP_RECEIVER_REBASE_PACKETS;
 	}
 	if (buffered && timestamp_is_before(receiver->buffered_timestamp, buffered_end)) {
 		receiver->buffered_timestamp = buffered_end;
@@ -214,6 +313,7 @@ struct rtp_playout_status rtp_receiver_playout_status(
 		return status;
 	status.stream_active = true;
 	status.ssrc = receiver->ssrc;
+	status.generation = receiver->generation;
 	status.timestamp = receiver->play_timestamp;
 	status.source_timestamp = receiver->buffered_timestamp;
 	status.source_packet_samples = receiver->source_packet_samples;

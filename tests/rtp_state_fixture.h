@@ -23,11 +23,19 @@ static inline bool rtp_receiver_states_equal(
 	       left->clock_timestamp == right->clock_timestamp &&
 	       left->buffered_timestamp == right->buffered_timestamp &&
 	       left->clock_pending_samples == right->clock_pending_samples &&
+	       left->generation == right->generation &&
+	       left->fresh_timestamp == right->fresh_timestamp &&
+	       left->rebase_active == right->rebase_active &&
+	       left->rebase_timestamp == right->rebase_timestamp &&
+	       left->rebase_packets == right->rebase_packets &&
+	       left->rebase_threshold == right->rebase_threshold &&
+	       left->rebase_settle_samples == right->rebase_settle_samples &&
 	       left->stats.packets_seen == right->stats.packets_seen &&
 	       left->stats.packets_accepted == right->stats.packets_accepted &&
 	       left->stats.malformed_packets == right->stats.malformed_packets &&
 	       left->stats.unexpected_payloads == right->stats.unexpected_payloads &&
 	       left->stats.ssrc_restarts == right->stats.ssrc_restarts &&
+	       left->stats.timestamp_restarts == right->stats.timestamp_restarts &&
 	       left->stats.sequence_gaps == right->stats.sequence_gaps &&
 	       left->stats.sequence_duplicates == right->stats.sequence_duplicates &&
 	       left->stats.sequence_out_of_order == right->stats.sequence_out_of_order &&

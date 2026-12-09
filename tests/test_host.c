@@ -502,6 +502,42 @@ static bool test_paced_small_reserve_and_watchdog(void)
 	return true;
 }
 
+static bool test_paced_stream_follows_timestamp_rebase(void)
+{
+	/* A relayed stream left its first timestamp base for good under one
+	 * SSRC. Every later packet was dropped as early, none fed the clock, and
+	 * the established-media watchdog ended the call five seconds on. */
+	struct clock_fixture fixture;
+	size_t frames, received = 0;
+
+	CHECK(clock_fixture_open(&fixture, 60), "rebase fixture failed");
+	for (unsigned int tick = 0; tick < 400; ++tick) {
+		enum modem_host_result result;
+
+		CHECK(clock_fixture_send_part(&fixture, 1, tick,
+			      tick < 15 ? 0 : UINT32_C(1986397984), CLOCK_FRAME_SAMPLES),
+		      "rebase packet failed");
+		result = modem_host_step(fixture.host, tick * UINT64_C(20000000), NULL, &frames);
+		CHECK((result == MODEM_HOST_OK || result == MODEM_HOST_IDLE) && frames <= 2 &&
+		      fake.hangups == 0, "host result %d ended the call at packet %u",
+		      (int)result, tick);
+		if (fixture.capture.received_count > sizeof(fixture.capture.received) / 2) {
+			received += fixture.capture.received_count;
+			fixture.capture.received_count = 0;
+		}
+	}
+	received += fixture.capture.received_count;
+	/* Four packets wait for the fifth to confirm the base; two prefills and
+	 * the tail still buffered account for the rest. The last sample played
+	 * is from one of the last eight packets, each filled with its number
+	 * plus one. */
+	CHECK(received >= 380 * CLOCK_FRAME_SAMPLES && fixture.capture.received_count != 0 &&
+	      (uint8_t)(400 - fixture.capture.received[fixture.capture.received_count - 1]) <= 8,
+	      "only %zu samples of the moved stream reached the modem", received);
+	clock_fixture_close(&fixture);
+	return true;
+}
+
 static bool test_paced_early_media_handoff(void)
 {
 	struct clock_fixture fixture;
@@ -584,6 +620,34 @@ static bool test_remote_pacing_preserves_credit_and_restart(void)
 	      clock_fixture_send(&fixture, 0) &&
 	      modem_host_step(fixture.host, 20000000, NULL, &frames) == MODEM_HOST_OK && frames == 1,
 	      "idle media observations leaked the previous call's time origin or debt");
+	clock_fixture_close(&fixture);
+	return true;
+}
+
+static bool test_remote_rebase_retires_credit(void)
+{
+	struct clock_fixture fixture;
+	size_t frames;
+
+	CHECK(clock_fixture_open(&fixture, 0), "rebase credit fixture failed");
+	for (unsigned int frame = 0; frame < 8; ++frame)
+		CHECK(clock_fixture_send(&fixture, frame), "rebase credit burst failed");
+	CHECK(modem_host_step(fixture.host, 1000000000, NULL, &frames) == MODEM_HOST_OK &&
+	      frames == 4, "the burst was not bounded to four frames");
+	/* Four frames of credit are still owed when the stream moves to another
+	 * timestamp base under its SSRC. The fifth packet there restarts it. */
+	for (unsigned int frame = 8; frame < 13; ++frame)
+		CHECK(clock_fixture_send_part(&fixture, 1, frame, UINT32_C(1986397984),
+					      CLOCK_FRAME_SAMPLES), "moved packet failed");
+	CHECK(modem_host_step(fixture.host, 1000000000, NULL, &frames) == MODEM_HOST_IDLE &&
+	      frames == 0 &&
+	      modem_host_step(fixture.host, 1015000000, NULL, &frames) == MODEM_HOST_OK &&
+	      frames == 1 && fixture.capture.received_count == 5 * CLOCK_FRAME_SAMPLES &&
+	      fixture.capture.received[5 * CLOCK_FRAME_SAMPLES - 1] == 13 &&
+	      fixture.capture.generated_count == 0 &&
+	      modem_host_step(fixture.host, 1030000000, NULL, &frames) == MODEM_HOST_IDLE &&
+	      frames == 0,
+	      "a stream restarted under its SSRC inherited retired RTP credit");
 	clock_fixture_close(&fixture);
 	return true;
 }
@@ -1180,9 +1244,11 @@ int main(void)
 		{ "paced reordering", test_paced_reordering_keeps_transmit_running },
 		{ "paced loss", test_paced_loss_does_not_hold_transmission },
 		{ "paced reserve and watchdog", test_paced_small_reserve_and_watchdog },
+		{ "paced timestamp base change", test_paced_stream_follows_timestamp_rebase },
 		{ "paced early handoff", test_paced_early_media_handoff },
 		{ "remote partial deadline", test_remote_partial_frame_is_bounded },
 		{ "remote pacing and restart", test_remote_pacing_preserves_credit_and_restart },
+		{ "remote timestamp base change", test_remote_rebase_retires_credit },
 		{ "remote feedback ceiling", test_remote_feedback_clock_is_bounded },
 		{ "audio failure lifecycle",
 		  test_audio_failure_waits_for_a_new_media_lifecycle },

@@ -61,9 +61,21 @@ it is not also mistaken for oscillator drift. No waveform samples are inserted,
 dropped or resampled to correct clock frequency.
 
 A new SSRC resets frequency acquisition and receive state, while preserving
-pacing credit. A new media lifecycle resets both. Backward owner timestamps
-cannot renew credit. Deadline overflow ends media processing rather than
-spinning or wrapping time.
+pacing credit. So does a timestamp base change under an unchanged SSRC, which
+some gateways make and a relay can strip of its marker bit. The receiver
+follows one once five fresh packets in a row lie wholly outside the window on
+the new base: behind playout the first of them must carry a timestamp earlier
+than the packet before it, ahead of the window it must lie a whole window or
+more from the last buffered timestamp. The stream restarts on the fifth and
+`timestamp_restarts` counts it. A fresh packet is ahead of every sequence
+number seen, or more than a hundred behind, which means the sender restarted
+its numbering as well. Overdue packets only ever move forward and are dropped
+as before, whatever their number; that includes a stream that stays behind
+playout for good after a delay step or a paused sender clock, which this rule
+does not rescue. Reordered or duplicated packets are not evidence either way.
+A further change needs twice as many packets, up to twenty, until one whole
+window has been buffered again. A new media lifecycle resets both. Backward owner timestamps cannot renew credit. Deadline overflow
+ends media processing rather than spinning or wrapping time.
 
 Before the first source stream, outgoing media runs at the nominal rate.
 This lets symmetric RTP gateways qualify the return route from several

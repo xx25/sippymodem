@@ -68,10 +68,12 @@ bool receive_clock_observe(struct receive_clock *clock, const struct rtp_playout
 {
 	if (!clock || !status || !clock->frames.running || clock->failed) return false;
 	if (!status->stream_active) return true;
-	bool new_source = !clock->source_valid || clock->ssrc != status->ssrc;
+	bool new_source = !clock->source_valid || clock->ssrc != status->ssrc ||
+		clock->generation != status->generation;
 	if (!new_source && clock->source_timestamp == status->source_timestamp) return true;
 	clock->source_valid = true;
 	clock->ssrc = status->ssrc;
+	clock->generation = status->generation;
 	clock->source_timestamp = status->source_timestamp;
 	double elapsed = clock->observation_elapsed_ns / 1e9;
 	clock->observation_elapsed_ns = 0;
