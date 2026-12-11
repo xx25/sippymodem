@@ -546,6 +546,8 @@ static bool run_timeline(
 	}
 	CHECK(v34_phase4_decision_receiver_is_complete(&fixture.receiver),
 	      "Phase 4 semantic owner did not complete");
+	CHECK(!fixture.receiver.mp_found_without_trn,
+	      "known TRN timeline took the MP hunt");
 	{
 		struct v34_phase4_decision_receiver saved = fixture.receiver;
 		struct v34_adaptive_equalizer_observation input =
@@ -887,7 +889,8 @@ static bool test_j_prime_requires_training_evidence(void)
 	return true;
 }
 
-static bool test_false_j_prime_preserves_training(void)
+static bool false_j_prime_preserves_training(
+	enum v34_constellation_size constellation)
 {
 	struct receive_fixture fixture = {
 		.clock.lineage = UINT64_C(14695981039346656037),
@@ -904,11 +907,9 @@ static bool test_false_j_prime_preserves_training(void)
 	uint8_t rotation;
 
 	CHECK(make_j_sequence(
-		      V34_CALLING_STATION, V34_CONSTELLATION_16_POINT,
-		      &j_sequence) &&
+		      V34_CALLING_STATION, constellation, &j_sequence) &&
 	      v34_phase4_decision_receiver_init(
-		      &fixture.receiver, &j_sequence,
-		      V34_CONSTELLATION_16_POINT) ==
+		      &fixture.receiver, &j_sequence, constellation) ==
 		      V34_PHASE4_DECISION_RECEIVER_OK,
 	      "false J-prime case did not initialize");
 	continued_j = j_sequence;
@@ -979,8 +980,8 @@ static bool test_false_j_prime_preserves_training(void)
 	CHECK(fixture.receiver.stage ==
 		      V34_PHASE4_DECISION_RECEIVER_CALL_TRN_CANDIDATE &&
 	      v34_training_sequence_init(
-		      &trn, V34_CALLING_STATION,
-		      V34_CONSTELLATION_16_POINT) == V34_TRAINING_SEQUENCE_OK,
+		      &trn, V34_CALLING_STATION, constellation) ==
+		      V34_TRAINING_SEQUENCE_OK,
 	      "real J-prime did not open its candidate");
 	for (unsigned int symbol = 0;
 	     symbol < V34_PHASE4_DECISION_RECEIVER_TRN_CONFIRM_SYMBOLS;
@@ -1003,8 +1004,740 @@ static bool test_false_j_prime_preserves_training(void)
 		      trn.last_clockwise_quarter_turns &&
 	      fixture.receiver.expected_trn.has_last_symbol ==
 		      trn.has_last_symbol &&
+	      !fixture.receiver.mp_received &&
+	      !fixture.receiver.mp_found_without_trn &&
 	      v34_phase4_decision_receiver_is_valid(&fixture.receiver),
 	      "real zero-seeded TRN did not confirm the boundary");
+	/* Only four-point decisions can carry a four-point caller's MP. */
+	CHECK(fixture.receiver.mp_receiver.has_previous_symbol ==
+		      (constellation == V34_CONSTELLATION_4_POINT),
+	      "MP hunt ran for the wrong training constellation");
+	return true;
+}
+
+static bool test_false_j_prime_preserves_training(void)
+{
+	return false_j_prime_preserves_training(V34_CONSTELLATION_16_POINT) &&
+	       false_j_prime_preserves_training(V34_CONSTELLATION_4_POINT);
+}
+
+/* Bring a four-point calling peer to its TRN candidate: J, then J-prime. */
+static bool open_call_candidate(
+	struct receive_fixture *fixture, uint8_t *last_rotation)
+{
+	struct v34_phase3_j_sequence j_sequence;
+	struct v34_phase4_j_prime_sequence j_prime;
+	struct qam_point normalized;
+	struct v34_analytic_sample point;
+
+	CHECK(make_j_sequence(
+		      V34_CALLING_STATION, V34_CONSTELLATION_4_POINT,
+		      &j_sequence) &&
+	      v34_phase4_decision_receiver_init(
+		      &fixture->receiver, &j_sequence,
+		      V34_CONSTELLATION_4_POINT) ==
+		      V34_PHASE4_DECISION_RECEIVER_OK,
+	      "MP hunt case did not initialize");
+	for (unsigned int symbol = 0;
+	     symbol < 2u * V34_PHASE3_J_PATTERN_SYMBOLS; ++symbol)
+		CHECK(v34_phase3_j_sequence_next_fixed(
+			      &j_sequence, &point, last_rotation) ==
+			      V34_PHASE3_J_SEQUENCE_OK &&
+		      receive_fixed(
+			      fixture, point, V34_PHASE4_DECISION_RECEIVER_OK),
+		      "MP hunt J observation %u stopped", symbol);
+	CHECK(v34_phase4_j_prime_sequence_init_from_j(
+		      &j_prime, &j_sequence) == V34_PHASE4_J_PRIME_SEQUENCE_OK,
+	      "MP hunt J-prime source did not initialize");
+	for (unsigned int symbol = 0;
+	     symbol < V34_PHASE4_J_PRIME_SYMBOLS; ++symbol)
+		CHECK(v34_phase4_j_prime_sequence_next(
+			      &j_prime, &normalized, last_rotation) ==
+			      V34_PHASE4_J_PRIME_SEQUENCE_OK &&
+		      normalized_to_fixed(
+			      V34_CONSTELLATION_4_POINT, &normalized, &point) &&
+		      receive_fixed(
+			      fixture, point, V34_PHASE4_DECISION_RECEIVER_OK),
+		      "MP hunt J-prime observation %u stopped", symbol);
+	CHECK(fixture->receiver.stage ==
+		      V34_PHASE4_DECISION_RECEIVER_CALL_TRN_CANDIDATE,
+	      "MP hunt J-prime did not open the TRN candidate");
+	return true;
+}
+
+static bool receive_call_rotation(
+	struct receive_fixture *fixture, uint8_t rotation,
+	bool *candidate_mismatch)
+{
+	struct v34_analytic_sample point;
+
+	CHECK(v34_training_constellation_fixed_point(
+		      V34_CONSTELLATION_4_POINT, 0u, rotation, &point) ==
+		      V34_CONSTELLATION_OK,
+	      "four-point training point could not be generated");
+	return receive_call_boundary(fixture, point, candidate_mismatch);
+}
+
+/* The training one modem family sends after J-prime: scrambled ones from a
+ * zero scrambler like TRN, but differentially encoded like J and MP, then
+ * scrambled 0011 until MP. No observation of it may report a record. */
+static bool feed_differential_training(
+	struct receive_fixture *fixture, struct v34_scrambler *scrambler,
+	uint8_t *rotation, unsigned int ones_symbols,
+	unsigned int alternating_symbols, bool *candidate_mismatch)
+{
+	for (unsigned int symbol = 0;
+	     symbol < ones_symbols + alternating_symbols; ++symbol) {
+		uint8_t dibit = symbol < ones_symbols ||
+				((symbol - ones_symbols) & 1u) != 0u ? 3u : 0u;
+		uint8_t next;
+
+		CHECK(v34_scramble_differential_dibit(
+			      scrambler, dibit, *rotation, &next) ==
+			      V34_FRAMING_OK &&
+		      receive_call_rotation(fixture, next, candidate_mismatch),
+		      "differential training symbol %u stopped", symbol);
+		*rotation = next;
+	}
+	return true;
+}
+
+/* The MP sources start from a TRN lineage. Any started one serves until the
+ * wire state it left is replaced. */
+static bool started_call_trn(struct v34_training_sequence *trn)
+{
+	struct v34_analytic_sample ignored;
+	uint8_t ignored_quarter;
+	uint8_t ignored_rotation;
+
+	return v34_training_sequence_init(
+		       trn, V34_CALLING_STATION, V34_CONSTELLATION_4_POINT) ==
+		       V34_TRAINING_SEQUENCE_OK &&
+	       v34_training_sequence_next_fixed(
+		       trn, &ignored, &ignored_quarter, &ignored_rotation) ==
+		       V34_TRAINING_SEQUENCE_OK;
+}
+
+/* Continue an MP source on an arbitrary wire state: MP continues the
+ * scrambler and the differential phase of whatever precedes it. */
+static bool continue_wire_state(
+	struct v34_phase4_mp *mp, const struct v34_scrambler *scrambler,
+	uint8_t rotation)
+{
+	mp->scrambler = *scrambler;
+	mp->previous_clockwise_quarter_turns = rotation;
+	CHECK(v34_phase4_mp_is_valid(mp), "MP source rejected its wire state");
+	return true;
+}
+
+static bool start_mp_after(
+	struct v34_phase4_mp *mp, const struct v34_scrambler *scrambler,
+	uint8_t rotation, const struct v34_mp_parameters *record)
+{
+	struct v34_training_sequence trn;
+
+	CHECK(started_call_trn(&trn) &&
+	      v34_phase4_mp_init_type0_from_trn(mp, &trn, record) ==
+		      V34_PHASE4_MP_OK,
+	      "MP source did not initialize");
+	return continue_wire_state(mp, scrambler, rotation);
+}
+
+static bool finish_call_mp_exchange(
+	struct receive_fixture *fixture, struct v34_phase4_mp *mp)
+{
+	struct v34_phase4_e_sequence e;
+	struct qam_point normalized;
+	struct v34_analytic_sample point;
+	uint8_t quarter;
+	uint8_t rotation;
+
+	for (unsigned int record = 0; record < 2u; ++record)
+		CHECK(v34_phase4_mp_start_next_type0_record(
+			      mp, &fixture->acknowledged) == V34_PHASE4_MP_OK &&
+		      feed_mp_record(fixture, mp, false),
+		      "MP-prime record %u stopped", record);
+	CHECK(fixture->acknowledged_records == 2u &&
+	      fixture->rejected_records == 0u &&
+	      fixture->receiver.stage == V34_PHASE4_DECISION_RECEIVER_MP,
+	      "MP-prime after the MP hunt was not accepted (%u, %u rejected)",
+	      fixture->acknowledged_records, fixture->rejected_records);
+	CHECK(v34_phase4_e_sequence_init_from_mp(&e, mp) ==
+		      V34_PHASE4_E_SEQUENCE_OK,
+	      "E source did not initialize");
+	while (!v34_phase4_e_sequence_is_complete(&e)) {
+		CHECK(v34_phase4_e_sequence_next(
+			      &e, &normalized, &quarter, &rotation) ==
+			      V34_PHASE4_E_SEQUENCE_OK &&
+		      v34_training_constellation_fixed_point(
+			      V34_CONSTELLATION_4_POINT, quarter, rotation,
+			      &point) == V34_CONSTELLATION_OK &&
+		      receive_fixed(
+			      fixture, point,
+			      v34_phase4_e_sequence_is_complete(&e) ?
+				      V34_PHASE4_DECISION_RECEIVER_E_COMPLETE :
+				      V34_PHASE4_DECISION_RECEIVER_OK),
+		      "E observation after the MP hunt stopped");
+	}
+	CHECK(v34_phase4_decision_receiver_is_complete(&fixture->receiver) &&
+	      fixture->receiver.mp_found_without_trn,
+	      "MP hunt did not complete Phase 4");
+	return true;
+}
+
+static bool call_is_hunting(const struct receive_fixture *fixture)
+{
+	return fixture->receiver.stage ==
+		       V34_PHASE4_DECISION_RECEIVER_CALL_J_PRIME &&
+	       !fixture->receiver.mp_received &&
+	       !fixture->receiver.mp_found_without_trn &&
+	       !fixture->receiver.record_pending &&
+	       fixture->receiver.trn_symbols == 0u &&
+	       fixture->rejected_records == 0u &&
+	       fixture->unacknowledged_records == 0u &&
+	       v34_phase4_decision_receiver_is_valid(&fixture->receiver);
+}
+
+static bool call_found_mp(const struct receive_fixture *fixture)
+{
+	return fixture->receiver.stage == V34_PHASE4_DECISION_RECEIVER_MP &&
+	       fixture->receiver.mp_received &&
+	       fixture->receiver.mp_found_without_trn &&
+	       fixture->receiver.trn_symbols == 0u &&
+	       !fixture->receiver.expected_trn.has_last_symbol &&
+	       fixture->rejected_records == 0u &&
+	       v34_phase4_decision_receiver_is_valid(&fixture->receiver);
+}
+
+/* A caller whose training after J-prime is not the known TRN is still heard:
+ * its first valid MP ends the J-prime hunt. */
+static bool test_call_mp_without_known_trn(void)
+{
+	struct receive_fixture fixture = {
+		.clock.lineage = UINT64_C(14695981039346656037),
+		.unacknowledged = parameters(false),
+		.acknowledged = parameters(true),
+	};
+	struct v34_scrambler scrambler;
+	struct v34_phase4_mp mp;
+	bool candidate_mismatch = false;
+	uint8_t rotation;
+
+	CHECK(open_call_candidate(&fixture, &rotation) &&
+	      v34_transmit_scrambler_init(&scrambler, V34_CALLING_STATION) ==
+		      V34_FRAMING_OK &&
+	      feed_differential_training(
+		      &fixture, &scrambler, &rotation, 768u, 4382u,
+		      &candidate_mismatch),
+	      "differential training stopped");
+	CHECK(candidate_mismatch && call_is_hunting(&fixture),
+	      "differential training did not return to the J-prime hunt");
+	CHECK(start_mp_after(
+		      &mp, &scrambler, rotation, &fixture.unacknowledged) &&
+	      feed_mp_record(&fixture, &mp, false),
+	      "first MP record after differential training stopped");
+	CHECK(call_found_mp(&fixture) &&
+	      fixture.unacknowledged_records == 1u,
+	      "first MP record did not end the J-prime hunt (%u accepted)",
+	      fixture.unacknowledged_records);
+	{
+		struct v34_phase4_decision_receiver corrupt = fixture.receiver;
+
+		corrupt.trn_symbols = V34_TRAINING_SEQUENCE_MIN_SYMBOLS;
+		CHECK(!v34_phase4_decision_receiver_is_valid(&corrupt),
+		      "MP hunt result was accepted with a TRN count");
+	}
+	CHECK(v34_phase4_mp_start_next_type0_record(
+		      &mp, &fixture.unacknowledged) == V34_PHASE4_MP_OK &&
+	      feed_mp_record(&fixture, &mp, false) &&
+	      fixture.unacknowledged_records == 2u,
+	      "repeated MP record after the hunt was not accepted");
+	return finish_call_mp_exchange(&fixture, &mp);
+}
+
+/* J-prime is sent once, so the known TRN with more early errors than its
+ * confirmation allows used to strand the receiver. Its MP is now found. */
+static bool test_call_mp_after_damaged_trn(void)
+{
+	enum { TRN_SYMBOLS = V34_TRAINING_SEQUENCE_MIN_SYMBOLS + 88 };
+	struct receive_fixture fixture = {
+		.clock.lineage = UINT64_C(14695981039346656037),
+		.unacknowledged = parameters(false),
+		.acknowledged = parameters(true),
+	};
+	struct v34_training_sequence trn;
+	struct v34_phase4_mp mp;
+	struct v34_analytic_sample point;
+	bool candidate_mismatch = false;
+	uint8_t quarter;
+	uint8_t rotation;
+
+	CHECK(open_call_candidate(&fixture, &rotation) &&
+	      v34_training_sequence_init(
+		      &trn, V34_CALLING_STATION, V34_CONSTELLATION_4_POINT) ==
+		      V34_TRAINING_SEQUENCE_OK,
+	      "damaged TRN case did not initialize");
+	for (unsigned int symbol = 0; symbol < TRN_SYMBOLS; ++symbol) {
+		CHECK(v34_training_sequence_next_fixed(
+			      &trn, &point, &quarter, &rotation) ==
+			      V34_TRAINING_SEQUENCE_OK &&
+		      receive_call_rotation(
+			      &fixture,
+			      symbol == 2u || symbol == 5u ?
+				      (uint8_t)((rotation + 1u) & 3u) : rotation,
+			      &candidate_mismatch),
+		      "damaged TRN symbol %u stopped", symbol);
+		CHECK(symbol < 5u || call_is_hunting(&fixture),
+		      "damaged TRN was confirmed at symbol %u", symbol);
+	}
+	CHECK(candidate_mismatch,
+	      "damaged TRN did not fail its confirmation");
+	CHECK(v34_phase4_mp_init_type0_from_trn(
+		      &mp, &trn, &fixture.unacknowledged) == V34_PHASE4_MP_OK &&
+	      feed_mp_record(&fixture, &mp, false) &&
+	      v34_phase4_mp_start_next_type0_record(
+		      &mp, &fixture.unacknowledged) == V34_PHASE4_MP_OK &&
+	      feed_mp_record(&fixture, &mp, false),
+	      "MP records after the damaged TRN stopped");
+	CHECK(call_found_mp(&fixture) &&
+	      fixture.unacknowledged_records >= 1u,
+	      "MP after the damaged TRN did not end the J-prime hunt");
+	return finish_call_mp_exchange(&fixture, &mp);
+}
+
+/* The hunt keeps one unbroken symbol stream for the MP decoder. A J-prime
+ * pattern ahead of MP opens a TRN candidate, and the symbols compared there
+ * are the first of the record. */
+static bool test_call_mp_hunt_spans_trn_candidate(void)
+{
+	static const uint8_t j_prime_dibits[V34_PHASE4_J_PRIME_SYMBOLS] = {
+		3, 3, 2, 1, 2, 1, 0, 1,
+	};
+	struct receive_fixture fixture = {
+		.clock.lineage = UINT64_C(14695981039346656037),
+		.unacknowledged = parameters(false),
+		.acknowledged = parameters(true),
+	};
+	struct v34_scrambler scrambler;
+	struct v34_phase4_mp mp;
+	bool candidate_mismatch = false;
+	uint8_t rotation;
+
+	CHECK(open_call_candidate(&fixture, &rotation) &&
+	      v34_transmit_scrambler_init(&scrambler, V34_CALLING_STATION) ==
+		      V34_FRAMING_OK &&
+	      feed_differential_training(
+		      &fixture, &scrambler, &rotation, 96u, 96u,
+		      &candidate_mismatch) &&
+	      candidate_mismatch && call_is_hunting(&fixture),
+	      "training ahead of the J-prime pattern stopped");
+	for (unsigned int symbol = 0;
+	     symbol < V34_PHASE4_J_PRIME_SYMBOLS; ++symbol) {
+		uint8_t next;
+
+		CHECK(v34_scramble_differential_dibit(
+			      &scrambler, j_prime_dibits[symbol], rotation,
+			      &next) == V34_FRAMING_OK &&
+		      receive_call_rotation(
+			      &fixture, next, &candidate_mismatch),
+		      "J-prime pattern symbol %u stopped", symbol);
+		rotation = next;
+	}
+	CHECK(fixture.receiver.stage ==
+		      V34_PHASE4_DECISION_RECEIVER_CALL_TRN_CANDIDATE,
+	      "J-prime pattern did not open a TRN candidate");
+	CHECK(start_mp_after(
+		      &mp, &scrambler, rotation, &fixture.unacknowledged) &&
+	      feed_mp_record(&fixture, &mp, false) &&
+	      call_found_mp(&fixture) &&
+	      fixture.unacknowledged_records == 1u,
+	      "MP record across the TRN candidate was lost");
+	return finish_call_mp_exchange(&fixture, &mp);
+}
+
+/* A record may also end while a TRN candidate is open. */
+static bool test_call_mp_found_in_trn_candidate(void)
+{
+	struct receive_fixture fixture = {
+		.clock.lineage = UINT64_C(14695981039346656037),
+		.unacknowledged = parameters(false),
+		.acknowledged = parameters(true),
+	};
+	struct v34_scrambler scrambler;
+	struct v34_phase4_mp mp;
+	struct v34_analytic_sample point;
+	bool candidate_mismatch = false;
+	bool complete;
+	uint8_t rotation;
+
+	CHECK(open_call_candidate(&fixture, &rotation) &&
+	      v34_transmit_scrambler_init(&scrambler, V34_CALLING_STATION) ==
+		      V34_FRAMING_OK &&
+	      feed_differential_training(
+		      &fixture, &scrambler, &rotation, 96u, 96u,
+		      &candidate_mismatch) &&
+	      start_mp_after(
+		      &mp, &scrambler, rotation, &fixture.unacknowledged),
+	      "record ending in a TRN candidate did not initialize");
+	for (unsigned int symbol = 0;; ++symbol) {
+		struct qam_point ignored;
+		uint8_t quarter;
+
+		/* One compared symbol leaves the candidate open with history. */
+		if (symbol + 2u == V34_PHASE4_MP_TYPE0_4_POINT_SYMBOLS) {
+			CHECK(call_is_hunting(&fixture),
+			      "record ended the hunt before its last symbols");
+			fixture.receiver.stage =
+				V34_PHASE4_DECISION_RECEIVER_CALL_TRN_CANDIDATE;
+		}
+		CHECK(v34_phase4_mp_next(
+			      &mp, &ignored, &quarter, &rotation, &complete) ==
+			      V34_PHASE4_MP_OK &&
+		      v34_training_constellation_fixed_point(
+			      V34_CONSTELLATION_4_POINT, quarter, rotation,
+			      &point) == V34_CONSTELLATION_OK,
+		      "record symbol %u could not be generated", symbol);
+		if (complete) {
+			CHECK(receive_fixed(
+				      &fixture, point,
+				      V34_PHASE4_DECISION_RECEIVER_RECORD_READY),
+			      "record end in a TRN candidate stopped");
+			break;
+		}
+		CHECK(receive_call_boundary(
+			      &fixture, point, &candidate_mismatch),
+		      "record symbol %u in a TRN candidate stopped", symbol);
+		CHECK(symbol + 2u != V34_PHASE4_MP_TYPE0_4_POINT_SYMBOLS ||
+		      (fixture.receiver.stage ==
+			       V34_PHASE4_DECISION_RECEIVER_CALL_TRN_CANDIDATE &&
+		       fixture.receiver.trn_symbols == 1u),
+		      "TRN candidate did not stay open for the record end");
+	}
+	CHECK(call_found_mp(&fixture) &&
+	      fixture.unacknowledged_records == 1u,
+	      "record ending in a TRN candidate was not accepted");
+	return finish_call_mp_exchange(&fixture, &mp);
+}
+
+/* Type 1 is what the differentially encoding family sends: the hunt must
+ * accept it with its precoder taps. */
+static bool test_call_mp_hunt_accepts_type1(void)
+{
+	struct receive_fixture fixture = {
+		.clock.lineage = UINT64_C(14695981039346656037),
+	};
+	struct v34_mp_type1_parameters sent = {
+		.common = parameters(false),
+		.precoder_coefficients = {
+			{ 0x1234, -0x0456 }, { -0x0789, 0x0abc },
+			{ 0x0010, -0x0020 },
+		},
+	};
+	struct v34_training_sequence trn;
+	struct v34_scrambler scrambler;
+	struct v34_phase4_mp mp;
+	bool candidate_mismatch = false;
+	bool complete;
+	unsigned int accepted = 0;
+	uint8_t rotation;
+
+	CHECK(v34_mp_type1_parameters_are_valid(&sent) &&
+	      open_call_candidate(&fixture, &rotation) &&
+	      v34_transmit_scrambler_init(&scrambler, V34_CALLING_STATION) ==
+		      V34_FRAMING_OK &&
+	      feed_differential_training(
+		      &fixture, &scrambler, &rotation, 96u, 96u,
+		      &candidate_mismatch) &&
+	      call_is_hunting(&fixture) && started_call_trn(&trn) &&
+	      v34_phase4_mp_init_type1_from_trn(&mp, &trn, &sent) ==
+		      V34_PHASE4_MP_OK &&
+	      continue_wire_state(&mp, &scrambler, rotation),
+	      "Type 1 hunt case did not initialize");
+	do {
+		struct v34_adaptive_equalizer_observation input;
+		struct v34_receive_action output = { 0 };
+		struct v34_mp_receive_event event = { 0 };
+		struct v34_analytic_sample point;
+		struct qam_point ignored;
+		enum v34_phase4_decision_receiver_result result;
+		uint8_t quarter;
+
+		CHECK(v34_phase4_mp_next(
+			      &mp, &ignored, &quarter, &rotation, &complete) ==
+			      V34_PHASE4_MP_OK &&
+		      v34_training_constellation_fixed_point(
+			      V34_CONSTELLATION_4_POINT, quarter, rotation,
+			      &point) == V34_CONSTELLATION_OK,
+		      "Type 1 MP source stopped");
+		input = observation(&fixture.clock, point);
+		result = v34_phase4_decision_receiver_observe(
+			&fixture.receiver, &input, TEST_DECODER_POWER_Q15,
+			&output, &event);
+		if (result == V34_PHASE4_DECISION_RECEIVER_OK)
+			continue;
+		CHECK(result == V34_PHASE4_DECISION_RECEIVER_RECORD_READY &&
+		      event.type == V34_MP_RECEIVE_TYPE1 &&
+		      event.frame_result == V34_MP_OK &&
+		      v34_mp_type1_parameters_are_equal(
+			      &event.parameters.type1, &sent) &&
+		      v34_phase4_decision_receiver_continue_mp(
+			      &fixture.receiver) ==
+			      V34_PHASE4_DECISION_RECEIVER_OK,
+		      "Type 1 hunt returned %d type %d result %d", result,
+		      event.type, event.frame_result);
+		accepted++;
+	} while (!complete);
+	CHECK(accepted == 1u && call_found_mp(&fixture),
+	      "Type 1 MP did not end the J-prime hunt (%u accepted)",
+	      accepted);
+	return true;
+}
+
+static bool feed_unchecked(
+	struct receive_fixture *fixture, struct v34_analytic_sample point)
+{
+	struct v34_adaptive_equalizer_observation input =
+		observation(&fixture->clock, point);
+	struct v34_receive_action output = { 0 };
+	struct v34_mp_receive_event event = { 0 };
+	enum v34_phase4_decision_receiver_result result =
+		v34_phase4_decision_receiver_observe(
+			&fixture->receiver, &input, TEST_DECODER_POWER_Q15,
+			&output, &event);
+
+	if (result == V34_PHASE4_DECISION_RECEIVER_RECORD_READY)
+		return v34_phase4_decision_receiver_continue_mp(
+			       &fixture->receiver) ==
+		       V34_PHASE4_DECISION_RECEIVER_OK;
+	return result == V34_PHASE4_DECISION_RECEIVER_OK ||
+	       result == V34_PHASE4_DECISION_RECEIVER_S_DETECTED ||
+	       result == V34_PHASE4_DECISION_RECEIVER_TRN_COMPLETE;
+}
+
+/* Drive a peer through its known TRN to accepted MP records. */
+static bool receive_known_trn_to_mp(
+	struct receive_fixture *fixture, enum v34_station_role role,
+	enum v34_constellation_size constellation)
+{
+	struct v34_phase3_s_sequence answer_s;
+	struct v34_phase3_j_sequence j_sequence;
+	struct v34_phase4_j_prime_sequence j_prime;
+	struct v34_training_sequence trn;
+	struct v34_phase4_mp mp;
+	struct v34_analytic_sample point;
+	struct qam_point normalized;
+	enum v34_phase3_s_section section;
+	bool complete;
+	uint8_t quarter;
+	uint8_t rotation;
+
+	CHECK(make_j_sequence(role, constellation, &j_sequence) &&
+	      v34_phase4_decision_receiver_init(
+		      &fixture->receiver, &j_sequence, constellation) ==
+		      V34_PHASE4_DECISION_RECEIVER_OK,
+	      "known TRN peer did not initialize");
+	if (role == V34_ANSWERING_STATION) {
+		CHECK(v34_phase3_s_sequence_init(&answer_s) ==
+			      V34_PHASE3_S_SEQUENCE_OK,
+		      "known TRN answer S did not initialize");
+		for (unsigned int symbol = 0;
+		     symbol < V34_PHASE3_S_SEQUENCE_SYMBOLS; ++symbol)
+			CHECK(v34_phase3_s_sequence_next(
+				      &answer_s, &normalized, &section) ==
+				      V34_PHASE3_S_SEQUENCE_OK &&
+			      normalized_to_fixed(
+				      V34_CONSTELLATION_4_POINT, &normalized,
+				      &point) &&
+			      feed_unchecked(fixture, point),
+			      "known TRN answer S symbol %u stopped", symbol);
+	} else {
+		for (unsigned int symbol = 0;
+		     symbol < 2u * V34_PHASE3_J_PATTERN_SYMBOLS; ++symbol)
+			CHECK(v34_phase3_j_sequence_next_fixed(
+				      &j_sequence, &point, &rotation) ==
+				      V34_PHASE3_J_SEQUENCE_OK &&
+			      feed_unchecked(fixture, point),
+			      "known TRN J symbol %u stopped", symbol);
+		CHECK(v34_phase4_j_prime_sequence_init_from_j(
+			      &j_prime, &j_sequence) ==
+			      V34_PHASE4_J_PRIME_SEQUENCE_OK,
+		      "known TRN J-prime did not initialize");
+		for (unsigned int symbol = 0;
+		     symbol < V34_PHASE4_J_PRIME_SYMBOLS; ++symbol)
+			CHECK(v34_phase4_j_prime_sequence_next(
+				      &j_prime, &normalized, &rotation) ==
+				      V34_PHASE4_J_PRIME_SEQUENCE_OK &&
+			      normalized_to_fixed(
+				      V34_CONSTELLATION_4_POINT, &normalized,
+				      &point) &&
+			      feed_unchecked(fixture, point),
+			      "known TRN J-prime symbol %u stopped", symbol);
+	}
+	CHECK(v34_training_sequence_init(&trn, role, constellation) ==
+		      V34_TRAINING_SEQUENCE_OK,
+	      "known TRN source did not initialize");
+	for (unsigned int symbol = 0;
+	     symbol < MP_ACQUISITION_TRN_SYMBOLS; ++symbol)
+		CHECK(v34_training_sequence_next_fixed(
+			      &trn, &point, &quarter, &rotation) ==
+			      V34_TRAINING_SEQUENCE_OK &&
+		      feed_unchecked(fixture, point),
+		      "known TRN symbol %u stopped", symbol);
+	CHECK(v34_phase4_mp_init_type0_from_trn(
+		      &mp, &trn, &fixture->unacknowledged) == V34_PHASE4_MP_OK,
+	      "known TRN MP source did not initialize");
+	for (unsigned int record = 0; record < 3u; ++record) {
+		CHECK(record == 0u ||
+		      v34_phase4_mp_start_next_type0_record(
+			      &mp, &fixture->unacknowledged) == V34_PHASE4_MP_OK,
+		      "known TRN MP record %u did not start", record);
+		do {
+			struct qam_point ignored;
+
+			CHECK(v34_phase4_mp_next(
+				      &mp, &ignored, &quarter, &rotation,
+				      &complete) == V34_PHASE4_MP_OK &&
+			      v34_training_constellation_fixed_point(
+				      constellation, quarter, rotation,
+				      &point) == V34_CONSTELLATION_OK &&
+			      feed_unchecked(fixture, point),
+			      "known TRN MP record %u stopped", record);
+		} while (!complete);
+	}
+	return true;
+}
+
+/* The state after the hunt is valid only as the hunt leaves it. */
+static bool test_call_mp_hunt_result_validity(void)
+{
+	static const struct {
+		enum v34_station_role role;
+		enum v34_constellation_size constellation;
+	} others[] = {
+		{ V34_ANSWERING_STATION, V34_CONSTELLATION_4_POINT },
+		{ V34_CALLING_STATION, V34_CONSTELLATION_16_POINT },
+	};
+	struct receive_fixture fixture = {
+		.clock.lineage = UINT64_C(14695981039346656037),
+		.unacknowledged = parameters(false),
+		.acknowledged = parameters(true),
+	};
+	struct v34_phase4_decision_receiver corrupt;
+	struct v34_scrambler scrambler;
+	struct v34_phase4_mp mp;
+	struct v34_analytic_sample ignored;
+	bool candidate_mismatch = false;
+	uint8_t quarter;
+	uint8_t rotation;
+
+	CHECK(open_call_candidate(&fixture, &rotation) &&
+	      v34_transmit_scrambler_init(&scrambler, V34_CALLING_STATION) ==
+		      V34_FRAMING_OK &&
+	      feed_differential_training(
+		      &fixture, &scrambler, &rotation, 96u, 96u,
+		      &candidate_mismatch) &&
+	      start_mp_after(
+		      &mp, &scrambler, rotation, &fixture.unacknowledged) &&
+	      feed_mp_record(&fixture, &mp, false) &&
+	      call_found_mp(&fixture),
+	      "hunt result case did not initialize");
+	corrupt = fixture.receiver;
+	corrupt.mp_received = false;
+	CHECK(!v34_phase4_decision_receiver_is_valid(&corrupt),
+	      "hunt result was accepted without its record");
+	corrupt = fixture.receiver;
+	corrupt.trn_candidate_errors = 1u;
+	CHECK(!v34_phase4_decision_receiver_is_valid(&corrupt),
+	      "hunt result was accepted with a TRN candidate error");
+	corrupt = fixture.receiver;
+	CHECK(v34_training_sequence_next_fixed(
+		      &corrupt.expected_trn, &ignored, &quarter, &rotation) ==
+		      V34_TRAINING_SEQUENCE_OK &&
+	      !v34_phase4_decision_receiver_is_valid(&corrupt),
+	      "hunt result was accepted with a TRN lineage");
+	/* Neither an answering peer nor a sixteen-point caller is hunted: take
+	 * each through its known TRN to MP and claim the hunt for it. */
+	for (size_t index = 0; index < ARRAY_LENGTH(others); ++index) {
+		struct receive_fixture other = {
+			.clock.lineage = UINT64_C(14695981039346656037),
+			.unacknowledged = parameters(false),
+			.acknowledged = parameters(true),
+		};
+
+		CHECK(receive_known_trn_to_mp(
+			      &other, others[index].role,
+			      others[index].constellation) &&
+		      other.receiver.stage == V34_PHASE4_DECISION_RECEIVER_MP &&
+		      other.receiver.mp_received &&
+		      v34_phase4_decision_receiver_is_valid(&other.receiver),
+		      "known TRN case %zu did not reach MP", index);
+		corrupt = other.receiver;
+		corrupt.mp_found_without_trn = true;
+		corrupt.trn_symbols = 0u;
+		CHECK(v34_training_sequence_init(
+			      &corrupt.expected_trn, others[index].role,
+			      others[index].constellation) ==
+			      V34_TRAINING_SEQUENCE_OK &&
+		      !v34_phase4_decision_receiver_is_valid(&corrupt),
+		      "hunt result was accepted for case %zu", index);
+	}
+	return true;
+}
+
+/* Only a record with a valid CRC ends the hunt: a damaged record is not
+ * reported, and the E-length run of ones after it is not E. */
+static bool test_call_mp_hunt_requires_valid_record(void)
+{
+	struct receive_fixture fixture = {
+		.clock.lineage = UINT64_C(14695981039346656037),
+		.unacknowledged = parameters(false),
+		.acknowledged = parameters(true),
+	};
+	struct v34_scrambler scrambler;
+	struct v34_phase4_mp mp;
+	struct v34_phase4_e_sequence e;
+	struct qam_point normalized;
+	bool candidate_mismatch = false;
+	uint8_t quarter;
+	uint8_t rotation;
+
+	CHECK(open_call_candidate(&fixture, &rotation) &&
+	      v34_transmit_scrambler_init(&scrambler, V34_CALLING_STATION) ==
+		      V34_FRAMING_OK &&
+	      feed_differential_training(
+		      &fixture, &scrambler, &rotation, 96u, 96u,
+		      &candidate_mismatch) &&
+	      start_mp_after(
+		      &mp, &scrambler, rotation, &fixture.unacknowledged) &&
+	      feed_mp_record(&fixture, &mp, true),
+	      "damaged MP record in the hunt stopped");
+	CHECK(candidate_mismatch && call_is_hunting(&fixture),
+	      "damaged MP record ended the J-prime hunt");
+	CHECK(v34_phase4_e_sequence_init_from_mp(&e, &mp) ==
+		      V34_PHASE4_E_SEQUENCE_OK,
+	      "E source in the hunt did not initialize");
+	while (!v34_phase4_e_sequence_is_complete(&e))
+		CHECK(v34_phase4_e_sequence_next(
+			      &e, &normalized, &quarter, &rotation) ==
+			      V34_PHASE4_E_SEQUENCE_OK &&
+		      receive_call_rotation(
+			      &fixture, rotation, &candidate_mismatch),
+		      "ones run in the hunt stopped");
+	CHECK(call_is_hunting(&fixture) &&
+	      fixture.receiver.mp_receiver.consecutive_ones ==
+		      V34_PHASE4_E_BITS &&
+	      !v34_phase4_decision_receiver_is_complete(&fixture.receiver),
+	      "ones run without a valid MP changed the hunt");
+	CHECK(v34_phase4_mp_start_next_type0_record(
+		      &mp, &fixture.unacknowledged) == V34_PHASE4_MP_OK,
+	      "MP source after the ones run did not restart");
+	mp.scrambler = e.scrambler;
+	mp.previous_clockwise_quarter_turns = rotation;
+	CHECK(v34_phase4_mp_is_valid(&mp) &&
+	      feed_mp_record(&fixture, &mp, false) &&
+	      call_found_mp(&fixture) &&
+	      fixture.unacknowledged_records == 1u,
+	      "valid MP record after the ones run did not end the hunt");
 	return true;
 }
 
@@ -1099,6 +1832,17 @@ static bool test_validation_and_transactionality(void)
 	CHECK(!v34_phase4_decision_receiver_is_valid(&receiver),
 	      "training receiver accepted the online-only acquisition policy");
 	receiver.answer_s.acquire_phase = true;
+	receiver.mp_found_without_trn = true;
+	CHECK(!v34_phase4_decision_receiver_is_valid(&receiver),
+	      "MP hunt result was accepted before any record");
+	receiver.mp_found_without_trn = false;
+	CHECK(v34_phase4_decision_receiver_resume_online(
+		      &saved, V34_CALLING_STATION) ==
+		      V34_PHASE4_DECISION_RECEIVER_OK,
+	      "online owner did not initialize");
+	saved.mp_found_without_trn = true;
+	CHECK(!v34_phase4_decision_receiver_is_valid(&saved),
+	      "rate renegotiation accepted the MP hunt result");
 	receiver.stage = (enum v34_phase4_decision_receiver_stage)99;
 	CHECK(!v34_phase4_decision_receiver_is_valid(NULL) &&
 	      !v34_phase4_decision_receiver_is_valid(&receiver) &&
@@ -1168,6 +1912,20 @@ int main(void)
 		  test_j_prime_requires_training_evidence },
 		{ "false J-prime preserves training",
 		  test_false_j_prime_preserves_training },
+		{ "caller MP without the known TRN",
+		  test_call_mp_without_known_trn },
+		{ "caller MP after a damaged TRN",
+		  test_call_mp_after_damaged_trn },
+		{ "caller MP hunt spans a TRN candidate",
+		  test_call_mp_hunt_spans_trn_candidate },
+		{ "caller MP found in a TRN candidate",
+		  test_call_mp_found_in_trn_candidate },
+		{ "caller MP hunt requires a valid record",
+		  test_call_mp_hunt_requires_valid_record },
+		{ "caller MP hunt accepts Type 1",
+		  test_call_mp_hunt_accepts_type1 },
+		{ "caller MP hunt result validity",
+		  test_call_mp_hunt_result_validity },
 		{ "validation and transactionality",
 		  test_validation_and_transactionality },
 		{ "E requires valid MP", test_e_requires_valid_mp },

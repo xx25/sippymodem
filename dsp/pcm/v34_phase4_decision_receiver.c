@@ -141,6 +141,15 @@ static bool trn_state_is_valid(
 	    receiver->trn_candidate_errors >
 		    V34_PHASE4_DECISION_RECEIVER_TRN_CONFIRM_MAX_ERRORS)
 		return false;
+	if (receiver->mp_found_without_trn)
+		return calling_peer &&
+		       receiver->mp_receiver.constellation ==
+			       V34_CONSTELLATION_4_POINT &&
+		       receiver->stage >= V34_PHASE4_DECISION_RECEIVER_MP &&
+		       receiver->mp_received &&
+		       receiver->trn_symbols == 0u &&
+		       receiver->trn_candidate_errors == 0u &&
+		       trn_is_initial(&receiver->expected_trn);
 	if (receiver->stage == V34_PHASE4_DECISION_RECEIVER_ANSWER_S &&
 	    v34_phase3_s_hunt_is_complete(&receiver->answer_s))
 		return receiver->trn_symbols <
@@ -202,7 +211,8 @@ bool v34_phase4_decision_receiver_is_valid(
 	    !answer_confirmation_is_valid(receiver) ||
 	    (receiver->rate_renegotiation ?
 	     (receiver->stage < V34_PHASE4_DECISION_RECEIVER_MP ||
-	      receiver->mp_receiver.constellation != V34_CONSTELLATION_4_POINT) :
+	      receiver->mp_receiver.constellation != V34_CONSTELLATION_4_POINT ||
+	      receiver->mp_found_without_trn) :
 	     (!answer_s_state_is_valid(receiver) ||
 	      !call_j_prime_state_is_valid(receiver) ||
 	      !trn_state_is_valid(receiver))) ||
@@ -455,21 +465,71 @@ static bool advance_call_j_prime(
 	return true;
 }
 
+/* Feed the caller's four-point decision to the MP decoder as well. Only a
+ * record with a valid CRC counts. The stream ahead of MP is J, J-prime and
+ * whatever training the caller sends; to pass for a record it would need the
+ * seventeen-one synchronization, the start bits and a matching CRC. A
+ * sixteen-point caller is left to the known TRN, whose symbols these
+ * four-point decisions cannot carry. */
+static bool hunt_call_mp(
+	struct v34_phase4_decision_receiver *receiver,
+	const struct v34_fixed_training_decision *hard,
+	struct v34_mp_receive_event *event, bool *found)
+{
+	struct v34_mp_receive_event emitted = { 0 };
+
+	*found = false;
+	if (receiver->mp_receiver.constellation != V34_CONSTELLATION_4_POINT)
+		return true;
+	if (v34_phase4_mp_receive_decision(
+		    &receiver->mp_receiver, hard->quarter_point,
+		    hard->clockwise_quarter_turns, &emitted) !=
+	    V34_PHASE4_MP_RECEIVER_OK)
+		return false;
+	if ((emitted.type != V34_MP_RECEIVE_TYPE0 &&
+	     emitted.type != V34_MP_RECEIVE_TYPE1) ||
+	    emitted.frame_result != V34_MP_OK)
+		return true;
+	*event = emitted;
+	*found = true;
+	return true;
+}
+
+/* The caller's MP was decoded although its TRN was not recognized. Continue
+ * as after any first record; the unused TRN lineage returns to its initial
+ * state. */
+static enum v34_phase4_decision_receiver_result accept_call_mp(
+	struct v34_phase4_decision_receiver *receiver)
+{
+	if (!reset_expected_trn(receiver))
+		return V34_PHASE4_DECISION_RECEIVER_INVALID_STATE;
+	receiver->stage = V34_PHASE4_DECISION_RECEIVER_MP;
+	receiver->mp_found_without_trn = true;
+	receiver->mp_received = true;
+	receiver->record_pending = true;
+	return V34_PHASE4_DECISION_RECEIVER_RECORD_READY;
+}
+
 static enum v34_phase4_decision_receiver_result receive_call_j_prime(
 	struct v34_phase4_decision_receiver *receiver,
 	const struct v34_adaptive_equalizer_observation *observation,
 	uint16_t decoder_power_q15,
 	const struct v34_fixed_training_decision *hard,
-	struct v34_receive_action *output)
+	struct v34_receive_action *output,
+	struct v34_mp_receive_event *event)
 {
 	bool detected;
+	bool mp_found;
 
 	if (!advance_call_j_prime(
-		    receiver, observation, hard, &detected))
+		    receiver, observation, hard, &detected) ||
+	    !hunt_call_mp(receiver, hard, event, &mp_found))
 		return V34_PHASE4_DECISION_RECEIVER_INVALID_STATE;
 	*output = v34_receive_action_commit(
 		observation, hard->target, decoder_power_q15,
 		V34_ADAPTIVE_EQUALIZER_FULL);
+	if (mp_found)
+		return accept_call_mp(receiver);
 	if (detected)
 		receiver->stage =
 			V34_PHASE4_DECISION_RECEIVER_CALL_TRN_CANDIDATE;
@@ -483,16 +543,25 @@ receive_call_trn_candidate(
 	uint16_t decoder_power_q15,
 	const struct v34_fixed_training_decision *j_hard,
 	const struct v34_fixed_training_decision *trn_hard,
-	struct v34_receive_action *output)
+	struct v34_receive_action *output,
+	struct v34_mp_receive_event *event)
 {
 	struct v34_analytic_sample expected;
 	uint8_t expected_quarter;
 	uint8_t expected_rotation;
 	bool j_prime_detected;
+	bool mp_found;
 
 	if (!advance_call_j_prime(
-		    receiver, observation, j_hard, &j_prime_detected))
+		    receiver, observation, j_hard, &j_prime_detected) ||
+	    !hunt_call_mp(receiver, j_hard, event, &mp_found))
 		return V34_PHASE4_DECISION_RECEIVER_INVALID_STATE;
+	if (mp_found) {
+		*output = v34_receive_action_commit(
+			observation, trn_hard->target, decoder_power_q15,
+			V34_ADAPTIVE_EQUALIZER_FULL);
+		return accept_call_mp(receiver);
+	}
 	if (v34_training_sequence_next_fixed(
 		    &receiver->expected_trn, &expected, &expected_quarter,
 		    &expected_rotation) != V34_TRAINING_SEQUENCE_OK)
@@ -746,7 +815,7 @@ v34_phase4_decision_receiver_observe(
 			return V34_PHASE4_DECISION_RECEIVER_INVALID_STATE;
 		result = receive_call_trn_candidate(
 			&next, observation, decoder_power_q15, &j_hard, &hard,
-			&generated);
+			&generated, &emitted);
 	} else if (next.stage == V34_PHASE4_DECISION_RECEIVER_TRN)
 		result = receive_trn(
 			&next, observation, decoder_power_q15, &hard,
@@ -759,7 +828,7 @@ v34_phase4_decision_receiver_observe(
 	else if (next.stage == V34_PHASE4_DECISION_RECEIVER_CALL_J_PRIME)
 		result = receive_call_j_prime(
 			&next, observation, decoder_power_q15, &hard,
-			&generated);
+			&generated, &emitted);
 	else if (next.stage == V34_PHASE4_DECISION_RECEIVER_ANSWER_S)
 		result = receive_answer_s(
 			&next, observation, decoder_power_q15,

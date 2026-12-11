@@ -438,6 +438,76 @@ static bool run_pair(
 		caller, answerer, caller_seen, answerer_seen);
 }
 
+/* The caller's first Phase 4 TRN symbols reach the answerer inverted, so the
+ * known TRN is not recognized after the one J-prime. The answerer finds the
+ * caller's MP by its own synchronization and both ends reach data. */
+static bool test_answerer_finds_mp_after_damaged_trn(void)
+{
+	enum { FIRST_DAMAGED_SYMBOL = 2, DAMAGED_SYMBOLS = 6 };
+	struct endpoint caller;
+	struct endpoint answerer;
+	int16_t caller_receive = 0;
+	int16_t answerer_receive = 0;
+	bool found_without_trn = false;
+
+	CHECK(endpoint_init(&caller, V34_CALLING_STATION) &&
+	      endpoint_init(&answerer, V34_ANSWERING_STATION),
+	      "damaged TRN endpoints did not initialize");
+	caller.remote_data = &answerer.phase4.transmit.data;
+	answerer.remote_data = &caller.phase4.transmit.data;
+	for (size_t index = 0; index < SAMPLE_LIMIT; ++index) {
+		int16_t caller_transmit;
+		int16_t answerer_transmit;
+		uint32_t caller_events;
+		uint32_t answerer_events;
+
+		CHECK(endpoint_sample(
+			      &caller, caller_receive,
+			      &caller_transmit, &caller_events) &&
+		      endpoint_sample(
+			      &answerer, answerer_receive,
+			      &answerer_transmit, &answerer_events),
+		      "damaged TRN exchange stopped at sample %zu", index);
+		caller_receive = answerer_transmit;
+		answerer_receive = caller_transmit;
+		if (caller.phase4_active &&
+		    !caller.phase4.transmit_data_active &&
+		    caller.phase4.transmit.training.stage ==
+			    V34_TRAINING_TRANSMITTER_PHASE4_TRN) {
+			uint32_t symbol =
+				caller.phase4.transmit.training.phase4_trn_symbols;
+
+			if (symbol >= FIRST_DAMAGED_SYMBOL &&
+			    symbol < FIRST_DAMAGED_SYMBOL + DAMAGED_SYMBOLS)
+				answerer_receive = answerer_receive == INT16_MIN ?
+					INT16_MAX : (int16_t)-answerer_receive;
+		}
+		found_without_trn |= answerer.phase4_active &&
+			answerer.phase4.receive.stage ==
+				V34_PHASE34_RECEIVER_PHASE4 &&
+			answerer.phase4.receive.semantic.phase4
+				.mp_found_without_trn;
+		if (caller.phase4_active && answerer.phase4_active &&
+		    v34_phase4_exchange_is_online(&caller.phase4) &&
+		    v34_phase4_exchange_is_online(&answerer.phase4) &&
+		    caller.mapping_frames_received >= 4u &&
+		    answerer.mapping_frames_received >= 4u) {
+			CHECK(found_without_trn &&
+			      !v34_phase4_exchange_has_failed(&caller.phase4) &&
+			      !v34_phase4_exchange_has_failed(&answerer.phase4) &&
+			      caller.phase4.receive_b1_complete &&
+			      answerer.phase4.receive_b1_complete,
+			      "damaged TRN exchange reached data another way");
+			return true;
+		}
+	}
+	CHECK(false,
+	      "damaged TRN exchange did not reach reciprocal data: "
+	      "active=%d/%d found=%d frames=%u/%u",
+	      caller.phase4_active, answerer.phase4_active, found_without_trn,
+	      caller.mapping_frames_received, answerer.mapping_frames_received);
+}
+
 /* A protocol peer built from the public line/sequence primitives. It sends
  * S/S-bar, optional TRN, repeated MP/MP-prime, E, B1, and fresh data; it does
  * not alter the responder's state or fabricate a Phase 3 handoff. */
@@ -1607,6 +1677,8 @@ int main(void)
 		  test_mp_transition_schedule },
 		{ "generated online exchange",
 		  test_generated_online_exchange },
+		{ "answerer finds MP after a damaged TRN",
+		  test_answerer_finds_mp_after_damaged_trn },
 		{ "incremental exchange with synchronous peers", test_incremental_exchange },
 		{ "online rate renegotiation in either direction",
 		  test_online_rate_renegotiation },

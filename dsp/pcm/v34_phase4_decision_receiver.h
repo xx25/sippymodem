@@ -49,7 +49,8 @@ enum v34_phase4_decision_receiver_result {
 };
 
 /* Own only the Phase 4 S/TRN/MP/E semantics. Both roles retain at least 512
- * known TRN decisions. Four-point reception advances that known lineage until
+ * known TRN decisions, except a caller heard as described below. Four-point
+ * reception advances that known lineage until
  * the physical MP boundary diverges; sixteen-point reception lets the
  * continuous MP decoder self-synchronize. The answering peer first supplies
  * its S/S-bar boundary, confirmed by the peer's TRN scrambler before the
@@ -58,7 +59,19 @@ enum v34_phase4_decision_receiver_result {
  * and one adaptive equalizer remain in the aggregate receive owner through
  * B1 and data. A complete MP event pauses this owner for the controller. After
  * a valid MP, the continuous decoder also accepts E: V.34 permits E to end the
- * exchange when the peer's MP-prime was missed. */
+ * exchange when the peer's MP-prime was missed.
+ *
+ * A four-point caller is also heard when its known TRN is not recognized.
+ * J-prime is sent once, so a caller whose signal after it does not match that
+ * TRN (a modem that differentially encodes its training, or a TRN damaged in
+ * its first symbols) would otherwise leave this receiver hunting J-prime
+ * until the Phase 4 limit. While it waits for J-prime or confirms a TRN
+ * candidate, the same four-point decisions therefore feed the
+ * self-synchronizing MP decoder, and the first record with a valid CRC moves
+ * it to MP reception with no TRN decisions retained. Until then a record
+ * that fails its CRC is not reported; from then on reception is that of any
+ * MP. The equalizer has adapted on decisions alone, as it does throughout
+ * the hunt. */
 struct v34_phase4_decision_receiver {
 	struct v34_phase3_s_hunt answer_s;
 	struct v34_phase4_j_prime_receiver call_j_prime;
@@ -75,6 +88,8 @@ struct v34_phase4_decision_receiver {
 	bool record_pending;
 	bool mp_received;
 	bool rate_renegotiation;
+	/* The caller's MP was found although its TRN was not recognized. */
+	bool mp_found_without_trn;
 };
 
 enum v34_phase4_decision_receiver_result
