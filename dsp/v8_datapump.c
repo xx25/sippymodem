@@ -19,6 +19,7 @@
 #include "v90_datapump.h"
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -94,7 +95,65 @@ struct v8_datapump {
 	bool v34_fallback;
 	bool restarted;
 	bool legacy_v32;
+	bool call_menu_logged;
 };
+
+/* Field diagnostics: V.8 menus as text. */
+static void append_name(char *text, size_t size, size_t *used, const char *name)
+{
+	if (*used >= size)
+		return;
+	int length = snprintf(text + *used, size - *used, "%s%s", *used ? "," : "", name);
+	if (length > 0)
+		*used = *used + (size_t)length < size ? *used + (size_t)length : size;
+}
+
+static const char *modulation_list(unsigned modulations, char *text, size_t size)
+{
+	static const char *const names[] = { "V34", "V34hdx", "V32", "V22", "V17", "V29hdx",
+		"V27ter", "V26ter", "V26bis", "V23", "V23hdx", "V21" };
+	size_t used = 0;
+	text[0] = '\0';
+	for (unsigned bit = 0; bit < sizeof(names) / sizeof(names[0]); ++bit)
+		if (modulations & (1u << bit))
+			append_name(text, size, &used, names[bit]);
+	if (used == 0)
+		snprintf(text, size, "none");
+	return text;
+}
+
+static const char *pcm_list(const struct v8_menu *menu, char *text, size_t size)
+{
+	size_t used = 0;
+	text[0] = '\0';
+	if (menu->pcm_present) {
+		if (menu->pcm_availability & V8_PCM_ANALOG)
+			append_name(text, size, &used, "analog");
+		if (menu->pcm_availability & V8_PCM_DIGITAL)
+			append_name(text, size, &used, "digital");
+		if (menu->pcm_availability & V8_PCM_V91)
+			append_name(text, size, &used, "V91");
+	}
+	if (used == 0)
+		snprintf(text, size, "none");
+	return text;
+}
+
+/* What the caller offered in CM, and what this answerer could offer back. */
+static void log_call_menu(struct v8_datapump *datapump)
+{
+	const struct v8_answering *answering = &datapump->handshake.answering;
+	const struct v8_menu *cm = &answering->observed_call_menu;
+	char mod[96], pcm[32], ours[96], our_pcm[32];
+	modem_diag(datapump->dp.modem,
+		"v8-cm fn=%u mod=%s pcm=%s lapm=%d access=%s0x%02x | ours mod=%s pcm=%s",
+		(unsigned)cm->call_function, modulation_list(cm->modulations, mod, sizeof(mod)),
+		pcm_list(cm, pcm, sizeof(pcm)), cm->lapm ? 1 : 0,
+		cm->pstn_access_present ? "" : "absent/", cm->pstn_access,
+		modulation_list(answering->local_menu.modulations, ours, sizeof(ours)),
+		pcm_list(&answering->local_menu, our_pcm, sizeof(our_pcm)));
+	datapump->call_menu_logged = true;
+}
 
 static struct dp *create_v8(
 	struct modem *modem, enum DP_ID id, int caller, int sample_rate,
@@ -434,7 +493,7 @@ static bool selected_pcm_role(
 static int request_handoff(struct v8_datapump *datapump)
 {
 	struct v8_menu menu;
-	enum v8_modulation modulation;
+	enum v8_modulation modulation = V8_MODULATION_NONE;
 	enum modem_pcm_role pcm_role = MODEM_PCM_ROLE_NONE;
 	enum DP_ID handoff = datapump->requested_datapump;
 	bool selected;
@@ -499,6 +558,13 @@ static int request_handoff(struct v8_datapump *datapump)
 	}
 	lapm = menu.lapm;
 selected:
+	{
+		char mod[96];
+		modem_diag(datapump->dp.modem, "v8-select role=%s qc=%d modulation=%s dp=%d pcm_role=%d lapm=%d v34_fallback=%d",
+			datapump->caller ? "caller" : "answerer", qc ? 1 : 0,
+			qc ? "pcm" : modulation_list((unsigned)modulation, mod, sizeof(mod)),
+			(int)handoff, (int)pcm_role, lapm ? 1 : 0, v34_fallback ? 1 : 0);
+	}
 	if (!qc && datapump->caller) {
 		datapump->handoff.call_menu = datapump->handshake.calling.local_menu;
 		datapump->handoff.joint_menu = menu;
@@ -576,6 +642,8 @@ static int process_v8_samples(
 				 &datapump->handshake.answering, receive, transmit,
 				 (size_t)count);
 		failed = result != V8_ANSWERING_OK;
+		if (datapump->handshake.answering.call_menu_observed && !datapump->call_menu_logged)
+			log_call_menu(datapump);
 		if (failed)
 			modem_note_disconnect(dp->modem, true, v8_answering_result_name(result));
 		complete = v8_answering_is_complete(

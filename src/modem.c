@@ -492,7 +492,8 @@ static bool diag_anomalies(const struct modem_diag *d)
 
 void modem_diag_tick(struct modem *m)
 {
-	if (m == NULL || !m->call_report.active)
+	/* After the end summary, cleardown is not a retrain. */
+	if (m == NULL || !m->call_report.active || m->diag.ended)
 		return;
 	struct modem_diag *d = &m->diag;
 	bool connected_state = IS_STATE_ONLINE(m->state) || m->state == STATE_EC_ESTAB;
@@ -864,6 +865,9 @@ void modem_update_status(struct modem *m, unsigned status)
 		modem_set_state(m,STATE_MODEM_ONLINE);
 		if (m->call_report.active)
 			m->call_report.connected = true;
+		/* A failed legacy answer probe notes a disconnect and the next probe
+		 * may still connect: the call goes on, and so do its diagnostics. */
+		m->diag.ended = false;
 		call_report_refresh(m);
 		modem_report_result(m,RESULT_CONNECT); // fixme
 		if(SPEAKER_CONTROL(m) == 1)

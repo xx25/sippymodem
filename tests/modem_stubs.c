@@ -27,6 +27,13 @@ __attribute__((weak)) void modem_note_disconnect(struct modem *modem, bool local
 	(void)reason;
 }
 
+/* Field diagnostics records are dropped by bare DSP fixtures. */
+__attribute__((weak)) void modem_diag(struct modem *modem, const char *format, ...)
+{
+	(void)modem;
+	(void)format;
+}
+
 /* Bare DSP fixtures supply bits directly and have no LAPM owner. */
 bool modem_ec_xid_recovery_ready(const struct modem *modem,
 	uint64_t timing_sample, uint16_t round_trip_samples)

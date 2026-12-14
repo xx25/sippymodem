@@ -2703,6 +2703,26 @@ static bool test_v8_handoff(void)
 			      !v8_datapump_selected_v34_fallback(answering_dp),
 		      "V.8 peers did not agree on handoff %u",
 		      (unsigned int)selections[selection].handoff);
+		{
+			/* The answerer records the caller's CM (none on Quick Connect,
+			 * which skips CM) and both ends record their selection. */
+			char answerer_log[MODEM_DIAG_RECORDS * MODEM_DIAG_TEXT] = "";
+			char caller_log[MODEM_DIAG_RECORDS * MODEM_DIAG_TEXT] = "";
+			char record[MODEM_DIAG_TEXT];
+			while (modem_diag_take(answerer, record, sizeof(record)))
+				strncat(answerer_log, record, sizeof(answerer_log) - strlen(answerer_log) - 1);
+			while (modem_diag_take(caller, record, sizeof(record)))
+				strncat(caller_log, record, sizeof(caller_log) - strlen(caller_log) - 1);
+			/* Every case here runs without Quick Connect: one CM each. */
+			const char *cm = strstr(answerer_log, "v8-cm fn=6 mod=");
+			CHECK(cm != NULL && strstr(cm + 1, "v8-cm") == NULL &&
+				      strstr(cm, " pcm=") != NULL && strstr(cm, " pcm=") < strstr(cm, " | ours ") &&
+				      strstr(answerer_log, "v8-select role=answerer qc=0") != NULL &&
+				      strstr(caller_log, "v8-select role=caller qc=0") != NULL &&
+				      strstr(caller_log, "v8-cm") == NULL,
+			      "V.8 menus were not recorded for handoff %u: %s",
+			      (unsigned int)selections[selection].handoff, answerer_log);
+		}
 		if (expected == DP_V91) {
 			const struct dp_operations *pcm = modem_dp_get_registered_ops(DP_V91);
 			struct modem *ends[] = { caller, answerer };

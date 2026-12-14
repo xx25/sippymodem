@@ -255,8 +255,11 @@ static enum v8_answering_result wait_call_menu_sample(
 		    &answering->call_menu_detector, bit, &call_menu,
 		    &confirmed) != V8_MENU_OK)
 		return V8_ANSWERING_INVALID_ARGUMENT;
-	if (confirmed)
+	if (confirmed) {
+		answering->observed_call_menu = call_menu;
+		answering->call_menu_observed = true;
 		return select_joint_menu(answering, &call_menu);
+	}
 	answering->state_samples++;
 	if (answering->state_samples == V8_ANSWERING_COARSE_GAIN_SAMPLES &&
 	    v8_line_conditioner_set_gain_mode(

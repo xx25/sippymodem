@@ -56,6 +56,10 @@ struct v8_answering {
 	struct v8_menu local_menu;
 	struct v8_menu call_menu;
 	struct v8_menu negotiated_menu;
+	/* The caller's confirmed CM as received, kept even when no joint menu
+	 * follows; diagnostics only. */
+	struct v8_menu observed_call_menu;
+	bool call_menu_observed;
 	struct v92_qc1_receiver qc_receiver;
 	struct v92_qc1_message qc_response;
 	struct v92_qc1_message qc_request;
