@@ -44,7 +44,7 @@ has ended and its `DISCONNECT` was sent, or is on its way.
 | `STATE gen=<n> tx=<bps> rx=<bps> carrier=<0\|1>` | The rates or the carrier changed (a retrain, a rate renegotiation). |
 | `DISCONNECT gen=<n> cause=<c> local=<0\|1> connected=<0\|1> reason=<text>` | The call or attempt is over. `reason` runs to the end of the event and may contain spaces. Causes: `local`, `remote`, `modem`, `media`, `overflow`, `shutdown`, `events`, `timeout`. |
 | `ERROR cmd=<name> result=<r>` | A command was refused. `DIAL` results: `busy` (the line is in a call, or still clearing the previous call's audio: retry shortly), `invalid`. |
-| `LOG gen=<n> level=<l> text=<text>` | A diagnostic line from the modem (training steps, the disconnect). Informational; dropped when the client is slow. |
+| `LOG gen=<n> level=<l> text=<text>` | A diagnostic line from the modem (training steps, the disconnect). Informational; dropped when the client is slow. The periodic `diag` counter lines are not sent; they go to the daemon's standard error only. |
 
 ## Ordering and flow control
 

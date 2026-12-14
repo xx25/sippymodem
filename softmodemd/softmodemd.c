@@ -618,8 +618,10 @@ static void forward_logs(struct app *app)
 			const struct sippymodem_log_record *r = &records[i];
 			const char *level = (unsigned int)r->level < 4 ? levels[r->level] : "info";
 			fprintf(stderr, "line %s gen=%llu: %s\n", level, (unsigned long long)r->generation, r->text);
+			/* Field diagnostics stay in the journal: the mailer keeps only
+			 * the first lines of a call for its report. */
 			if (r->level >= SIPPYMODEM_LOG_INFO && app->client_fd >= 0 && app->hello &&
-			    app->out_len < OUT_CAP / 2) {
+			    app->out_len < OUT_CAP / 2 && strncmp(r->text, "diag ", 5) != 0) {
 				char text[SIPPYMODEM_LOG_TEXT_MAX + 64];
 				int n = snprintf(text, sizeof(text), "LOG gen=%llu level=%s text=%s",
 					(unsigned long long)r->generation, level, r->text);
