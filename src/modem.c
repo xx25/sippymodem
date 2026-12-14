@@ -41,6 +41,8 @@
  *
  */
 
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -186,6 +188,8 @@ void modem_set_caller_number(struct modem *m, const char *number)
 	memcpy(m->caller_number, normalized, sizeof(normalized));
 }
 
+static void diag_call_end(struct modem *m, bool local, const char *reason);
+
 static void call_report_begin(struct modem *m, bool outgoing)
 {
 	m->disconnect_reason = NULL;
@@ -196,6 +200,9 @@ static void call_report_begin(struct modem *m, bool outgoing)
 		.available = true, .active = true, .outgoing = outgoing,
 		.sample_rate = m->srate,
 	};
+	/* Reset the per-call part; records still queued from the last call stay. */
+	memset((char *)&m->diag + offsetof(struct modem_diag, total), 0,
+		sizeof(m->diag) - offsetof(struct modem_diag, total));
 	if (outgoing)
 		memset(m->caller_number, 0, sizeof(m->caller_number));
 	else
@@ -238,6 +245,7 @@ void modem_finish_call_report(struct modem *m, bool local, const char *reason, u
 {
 	if (m == NULL || !m->call_report.active)
 		return;
+	diag_call_end(m, local, reason);
 	call_report_refresh(m);
 	if (!m->call_report.reason[0]) {
 		m->call_report.disconnect_local = local;
@@ -333,6 +341,229 @@ void modem_get_progress(const struct modem *m, struct modem_progress *progress)
 		memcpy(progress->step + sizeof(progress->step) - 4, "...", 4);
 }
 
+/* ---- field diagnostics (sippymodem fork) ----
+ * A bounded ring of text records and a set of link counters. The application
+ * drains the ring into its log after each media step; recording never feeds
+ * back into modem behaviour. Times are media seconds since the call began. */
+
+void modem_diag(struct modem *m, const char *format, ...)
+{
+	if (m == NULL || format == NULL)
+		return;
+	struct modem_diag *d = &m->diag;
+	if (d->count == MODEM_DIAG_RECORDS) {
+		d->head = (d->head + 1) % MODEM_DIAG_RECORDS;
+		--d->count;
+		++d->dropped;
+	}
+	char *text = d->text[(d->head + d->count) % MODEM_DIAG_RECORDS];
+	int prefix = snprintf(text, MODEM_DIAG_TEXT, "t=%.1f ", (double)m->count / MODEM_RATE);
+	if (prefix < 0 || prefix >= MODEM_DIAG_TEXT)
+		prefix = 0;
+	va_list args;
+	va_start(args, format);
+	(void)vsnprintf(text + prefix, MODEM_DIAG_TEXT - (size_t)prefix, format, args);
+	va_end(args);
+	++d->count;
+}
+
+bool modem_diag_take(struct modem *m, char *text, size_t size)
+{
+	if (m == NULL || text == NULL || size == 0)
+		return false;
+	struct modem_diag *d = &m->diag;
+	if (d->dropped) {
+		snprintf(text, size, "diag-dropped records=%u", d->dropped);
+		d->dropped = 0;
+		return true;
+	}
+	if (d->count == 0)
+		return false;
+	snprintf(text, size, "%s", d->text[d->head]);
+	d->head = (d->head + 1) % MODEM_DIAG_RECORDS;
+	--d->count;
+	return true;
+}
+
+static unsigned long diag_age_ms(const struct modem *m, uint64_t sample)
+{
+	uint64_t now = m->count;
+	if (now < sample)
+		return 0;
+	return (unsigned long)((now - sample) * 1000u / MODEM_RATE);
+}
+
+static bool diag_link_active(const struct modem *m)
+{
+	return m->cfg.ec && m->put_bits == modem_hdlc_put_bits &&
+		(IS_STATE_ONLINE(m->state) || m->state == STATE_EC_ESTAB);
+}
+
+static void diag_append(char *text, size_t size, size_t *used, const char *format, ...)
+	__attribute__((format(printf, 4, 5)));
+static void diag_append(char *text, size_t size, size_t *used, const char *format, ...)
+{
+	if (*used >= size)
+		return;
+	va_list args;
+	va_start(args, format);
+	int length = vsnprintf(text + *used, size - *used, format, args);
+	va_end(args);
+	if (length > 0)
+		*used = *used + (size_t)length < size ? *used + (size_t)length : size;
+}
+
+/* One counter line: traffic, LAPM state and receive age first, then only the
+ * counters that moved. A line that would not fit one record continues in a
+ * "<kind>+" record, so no number is ever cut. */
+static void diag_link_line(struct modem *m, const char *kind)
+{
+	struct modem_diag *d = &m->diag;
+	const struct modem_link_counters *t = &d->total, *k = &d->mark;
+	/* Leave room for modem_diag's "t=SSSSS.S " prefix. */
+	char text[MODEM_DIAG_TEXT - 12];
+	char lapm[96];
+	size_t used = 0;
+	modem_ec_diag_state(m, lapm, sizeof(lapm));
+	diag_append(text, sizeof(text), &used, "%s rate=%u/%u rx=+%u itx=+%u irx=+%u %s rx_age_ms=%ld",
+		kind, d->tx_bps, d->rx_bps, t->rx_frames - k->rx_frames,
+		t->i_tx - k->i_tx, t->i_rx - k->i_rx, lapm, modem_diag_rx_age_ms(m));
+	const struct { const char *name; uint32_t value; } optional[] = {
+		{ "fcs", t->rx_bad_fcs - k->rx_bad_fcs }, { "abt", t->rx_abort - k->rx_abort },
+		{ "sh", t->rx_short - k->rx_short }, { "ov", t->rx_overflow - k->rx_overflow },
+		{ "retx", t->i_retx - k->i_retx }, { "seq", t->i_seq_error - k->i_seq_error },
+		{ "rr", t->rr_rx - k->rr_rx }, { "rnr", t->rnr_rx - k->rnr_rx },
+		{ "rejr", t->rej_rx - k->rej_rx }, { "rejt", t->rej_tx - k->rej_tx },
+		{ "poll", t->polls_tx - k->polls_tx }, { "t401", t->t401 - k->t401 },
+		{ "t403", t->t403 - k->t403 }, { "gap", t->gaps - k->gaps },
+		{ "erased_ms", (uint32_t)((t->erased_samples - k->erased_samples) * 1000 / MODEM_RATE) },
+	};
+	for (size_t i = 0; i < sizeof(optional) / sizeof(optional[0]); ++i) {
+		if (!optional[i].value)
+			continue;
+		char piece[32];
+		int length = snprintf(piece, sizeof(piece), " %s=+%u", optional[i].name, optional[i].value);
+		if (length <= 0)
+			continue;
+		if (used + (size_t)length >= sizeof(text)) {
+			modem_diag(m, "%s", text);
+			used = 0;
+			diag_append(text, sizeof(text), &used, "%s+", kind);
+		}
+		diag_append(text, sizeof(text), &used, "%s", piece);
+	}
+	modem_diag(m, "%s", text);
+	d->mark = d->total;
+	d->last_line_sample = m->count;
+}
+
+/* A retrain is over: report it as ended if the data pump is connected again,
+ * else as abandoned (the call left the connected states first). */
+static void diag_retrain_finish(struct modem *m, bool connected_state)
+{
+	struct modem_diag *d = &m->diag;
+	if (connected_state && m->dp != NULL && m->dp->status == DPSTAT_CONNECT) {
+		d->retrain_end_sample = m->count;
+		struct dp_link_rates rates = datapump_get_link_rates(m->dp);
+		modem_diag(m, "retrain-end n=%u took_ms=%lu rate=%u/%u",
+			d->retrains, diag_age_ms(m, d->retrain_start_sample),
+			rates.transmit_bps, rates.receive_bps);
+	} else if (m->dp != NULL && m->dp->status == DPSTAT_CONNECT) {
+		/* Retrained, then the link ended within the same media step. */
+		modem_diag(m, "retrain-end n=%u took_ms=%lu then phase=%s",
+			d->retrains, diag_age_ms(m, d->retrain_start_sample), modem_call_phase(m));
+	} else {
+		modem_diag(m, "retrain-abandoned n=%u after_ms=%lu phase=%s",
+			d->retrains, diag_age_ms(m, d->retrain_start_sample), modem_call_phase(m));
+	}
+	d->retrain_cause = NULL;
+	d->training = false;
+}
+
+static bool diag_anomalies(const struct modem_diag *d)
+{
+	const struct modem_link_counters *t = &d->total, *k = &d->mark;
+	return t->rx_bad_fcs != k->rx_bad_fcs || t->rx_abort != k->rx_abort ||
+		t->rx_short != k->rx_short ||
+		t->rx_overflow != k->rx_overflow || t->i_retx != k->i_retx ||
+		t->i_seq_error != k->i_seq_error || t->rej_rx != k->rej_rx ||
+		t->rej_tx != k->rej_tx || t->t401 != k->t401 || t->gaps != k->gaps;
+}
+
+void modem_diag_tick(struct modem *m)
+{
+	if (m == NULL || !m->call_report.active)
+		return;
+	struct modem_diag *d = &m->diag;
+	bool connected_state = IS_STATE_ONLINE(m->state) || m->state == STATE_EC_ESTAB;
+	bool training = connected_state && m->dp != NULL && m->dp->status != DPSTAT_CONNECT;
+	if (connected_state && !training && m->dp != NULL) {
+		struct dp_link_rates rates = datapump_get_link_rates(m->dp);
+		if (rates.transmit_bps)
+			d->tx_bps = rates.transmit_bps;
+		if (rates.receive_bps)
+			d->rx_bps = rates.receive_bps;
+	}
+	if (training && !d->training) {
+		/* Flush the interval before the retrain: what led up to it. */
+		if (d->linked)
+			diag_link_line(m, "link-pre");
+		char lapm[96];
+		modem_ec_diag_state(m, lapm, sizeof(lapm));
+		bool caused = d->retrain_cause != NULL &&
+			m->count - d->retrain_cause_sample <= (uint64_t)MODEM_RATE;
+		d->retrain_start_sample = m->count;
+		++d->retrains;
+		modem_diag(m, "retrain-start n=%u by=%s rate=%u/%u %s rx_age_ms=%ld",
+			d->retrains, caused ? d->retrain_cause : "datapump",
+			d->tx_bps, d->rx_bps, lapm, modem_diag_rx_age_ms(m));
+		d->retrain_cause = NULL;
+	} else if (!training && d->training) {
+		diag_retrain_finish(m, connected_state);
+	}
+	d->training = training;
+	bool linked = diag_link_active(m) && !training;
+	if (!linked) {
+		d->linked = false;
+		return;
+	}
+	if (!d->linked) {
+		d->linked = true;
+		/* After a retrain the mark stays where link-pre left it, so the
+		 * first link-r line also carries what happened during training. */
+		if (!d->ever_linked)
+			d->mark = d->total;
+		d->ever_linked = true;
+		d->last_line_sample = m->count;
+		return;
+	}
+	uint64_t since_line = m->count - d->last_line_sample;
+	bool after_retrain = d->retrain_end_sample != 0 &&
+		m->count - d->retrain_end_sample <= 30UL * MODEM_RATE;
+	uint64_t interval = after_retrain ? 2u * MODEM_RATE :
+		diag_anomalies(d) ? 10u * MODEM_RATE : 60u * MODEM_RATE;
+	if (since_line >= interval)
+		diag_link_line(m, after_retrain ? "link-r" : "link");
+}
+
+static void diag_call_end(struct modem *m, bool local, const char *reason)
+{
+	struct modem_diag *d = &m->diag;
+	if (d->ended)
+		return;
+	d->ended = true;
+	if (d->training)
+		diag_retrain_finish(m, IS_STATE_ONLINE(m->state) || m->state == STATE_EC_ESTAB);
+	if (diag_link_active(m))
+		diag_link_line(m, "link-end");
+	const struct modem_link_counters *t = &d->total;
+	modem_diag(m, "end local=%d retrains=%u rx=%u fcs=%u abt=%u itx=%u retx=%u irx=%u rejr=%u rejt=%u "
+		"t401=%u t403=%u gap=%u erased_ms=%lu reason=%s",
+		local ? 1 : 0, d->retrains, t->rx_frames, t->rx_bad_fcs, t->rx_abort, t->i_tx, t->i_retx,
+		t->i_rx, t->rej_rx, t->rej_tx, t->t401, t->t403, t->gaps,
+		(unsigned long)(t->erased_samples * 1000 / MODEM_RATE), reason ? reason : "unknown");
+}
+
 void modem_note_disconnect(struct modem *m, bool local, const char *reason)
 {
 	if (m == NULL || reason == NULL || m->disconnect_reason != NULL)
@@ -343,6 +574,8 @@ void modem_note_disconnect(struct modem *m, bool local, const char *reason)
 	m->disconnect_reason = reason;
 	m->disconnect_local = local;
 	++m->disconnect_sequence;
+	if (m->call_report.active)
+		diag_call_end(m, local, reason);
 	if (m->call_report.active) {
 		struct modem_call_report *report = &m->call_report;
 		report->disconnect_local = local;
@@ -902,6 +1135,18 @@ static void modem_dp_process_frame(struct modem *m, enum g711_law law,
 		cnt = count;
 		if (cnt > m->frag)
 			cnt = m->frag;
+		if (received_mask != NULL &&
+		    (IS_STATE_ONLINE(m->state) || m->state == STATE_EC_ESTAB)) {
+			for (unsigned i = 0; i < cnt; ++i) {
+				bool erased = !received_mask[i];
+				if (erased) {
+					++m->diag.total.erased_samples;
+					if (!m->diag.in_gap)
+						++m->diag.total.gaps;
+				}
+				m->diag.in_gap = erased;
+			}
+		}
 		if (received_mask != NULL && m->put_bits == modem_hdlc_put_bits)
 			for (unsigned i = 0; i < cnt; ++i)
 				if (!received_mask[i]) {
@@ -976,7 +1221,13 @@ static void modem_dp_process_frame(struct modem *m, enum g711_law law,
 		    (IS_STATE_ONLINE(m->state) || m->state == STATE_EC_ESTAB) &&
 		    m->dp != NULL &&
 		    m->dp->op->retrain != NULL && modem_ec_take_retrain_request(m)) {
+			/* A request that joins a retrain already running names none. */
+			bool fresh = m->dp->status == DPSTAT_CONNECT;
 			int result = m->dp->op->retrain(m->dp);
+			if (result == 0 && fresh)
+				modem_diag_retrain_cause(m, "lapm-recovery");
+			modem_diag(m, "retrain-request by=lapm-recovery result=%s",
+				result == 0 ? "accepted" : "unavailable");
 			MODEM_DBG("stalled LAPM retrain: %s\n", result == 0 ? "accepted" : "unavailable");
 		}
 		if (ret == DPSTAT_OK)
@@ -1672,8 +1923,12 @@ int modem_online(struct modem *m, int retrain)
 				(void)modem_put_chars(m, CRLF_CHARS(m), 2);
 			}
 			retrain = 0;
-		} else if (m->dp->op->retrain(m->dp) != 0) {
-			return -1;
+		} else {
+			bool fresh = m->dp->status == DPSTAT_CONNECT;
+			if (m->dp->op->retrain(m->dp) != 0)
+				return -1;
+			if (fresh)
+				modem_diag_retrain_cause(m, "dte");
 		}
 	}
 	m->retrain_pending = retrain != 0;

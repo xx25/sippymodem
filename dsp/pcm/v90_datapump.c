@@ -822,6 +822,10 @@ static void service_link_v90(struct dp *dp)
 		}
 		/* The grant already belongs to this owner. Failed or retired phase
 		 * evidence keeps the normal full repair; it must not swallow it. */
+		/* Either repair below is this recovery's; a rate repair that does
+		 * not retrain lets the label expire unused. */
+		if (dp->status == DPSTAT_CONNECT)
+			modem_diag_retrain_cause(dp->modem, "lapm-recovery");
 		if (!pcm_tx_recovery_second_eligible(recovery, now, &observation) ||
 		    !try_transmit_rate_recovery(datapump, grant))
 			retrain_v90(dp);

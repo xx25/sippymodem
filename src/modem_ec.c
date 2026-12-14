@@ -41,6 +41,7 @@
  *
  */
 
+#include <stdio.h>
 #include <modem.h>
 #include <modem_state.h>
 #include <modem_debug.h>
@@ -938,6 +939,15 @@ static void t401_timeout(struct modem *m)
 	struct lapm_state *l = &m->ec.lapm;
 	int result = -1;
 	EC_DBG("t401_timeout: %d...\n",l->rtx_count);
+	if (m->diag.in_t403) {
+		/* An idle-link status enquiry (T403), not a lost acknowledgement. */
+		++m->diag.total.t403;
+	} else {
+		char state[96];
+		++m->diag.total.t401;
+		modem_ec_diag_state(m, state, sizeof(state));
+		modem_diag(m, "t401 %s rx_age_ms=%ld", state, modem_diag_rx_age_ms(m));
+	}
 	/* V.42 8.3.2.2/8.4.8/8.7.3/8.10.3: exhaust N400 before
 	 * another request. Data recovery terminates the physical connection
 	 * immediately (8.4.9.2), without starting a new DISC transaction. */
@@ -1018,8 +1028,11 @@ static void t403_timeout(struct modem *m)
 {
 	struct lapm_state *l = &m->ec.lapm;
 
-	if (l->state == LAPM_DATA && !xid_pending(l) && !l->rtx_count)
+	if (l->state == LAPM_DATA && !xid_pending(l) && !l->rtx_count) {
+		m->diag.in_t403 = true;
 		t401_timeout(m);
+		m->diag.in_t403 = false;
+	}
 }
 
 static void start_idle_timer(struct lapm_state *l)
@@ -1233,6 +1246,7 @@ static int rx_info(struct lapm_state *l, frame_t *f)
 	if (FRAME_NS(f)!= l->vr) {
 		/* TBD */ /* is info may be send */
 		EC_DBG("seq.error: ns %d, vr %d\n",FRAME_NS(f),l->vr);
+		++l->modem->diag.total.i_seq_error;
 		// reject should be sent
 		if (l->reject) {
 			/* V.42 8.4.6 note 2/8.5.1: answer every poll. A pending
@@ -1586,6 +1600,11 @@ static frame_t *lapm_get_tx_frame(void *framer)
 					f->buf[1] = FRAME_S_RR;
 			}
 			f->buf[2] = (l->vr << 1) | (f->buf[2] & 1);
+			/* U-frame polls (SABME, DISC, XID) are not counted. */
+			if (FRAME_CTRL(f) == FRAME_S_REJ)
+				++l->modem->diag.total.rej_tx;
+			if (FRAME_ADDR(f) == l->cmd_addr && FRAME_S_PF(f))
+				++l->modem->diag.total.polls_tx;
 		}
 		/* A borrowed frame frees one control slot. Preserve an unreported
 		 * sequence error until its REJ can use that slot. */
@@ -1606,6 +1625,17 @@ static frame_t *lapm_get_tx_frame(void *framer)
 	f->buf[0] = l->cmd_addr;
 	f->buf[1] = l->vs << 1;
 	f->buf[2] = l->vr << 1;
+	{
+		/* A frame behind the highest N(S) ever sent is a retransmission. */
+		struct modem_diag *d = &l->modem->diag;
+		unsigned behind = (d->next_new_ns - l->vs) & 0x7f;
+		if (behind != 0 && behind <= 64)
+			++d->total.i_retx;
+		else {
+			++d->total.i_tx;
+			d->next_new_ns = (l->vs + 1) & 0x7f;
+		}
+	}
 	l->vs = (l->vs + 1)&0x7f;
 	l->sent_information = true;
 	if (!l->modem->bit_timer || l->modem->bit_timer_func == t403_timeout)
@@ -1734,6 +1764,15 @@ static void lapm_rx_complete(void *framer, frame_t *f)
 		}
 	}
 	LAPM_PRINT_FRAME("rx",RX_IS_COMMAND(f),f,f->count);
+	modem_diag_rx_frame(l->modem);
+	if (type == FRAME_I)
+		++l->modem->diag.total.i_rx;
+	else if (type == FRAME_S) {
+		struct modem_link_counters *c = &l->modem->diag.total;
+		if (FRAME_CTRL(f) == FRAME_S_RR) ++c->rr_rx;
+		else if (FRAME_CTRL(f) == FRAME_S_RNR) ++c->rnr_rx;
+		else if (FRAME_CTRL(f) == FRAME_S_REJ) ++c->rej_rx;
+	}
 	switch(type) {
 	case FRAME_I:
 		rx_info(l,f);
@@ -1841,6 +1880,7 @@ static void reset_lapm_link(struct lapm_state *l)
 	l->passive_establishment_expired = false;
 	l->reject = LAPM_REJECT_NONE;
 	l->vs = 0;
+	l->modem->diag.next_new_ns = 0;
 	l->va = 0;
 	l->vr = 0;
 	l->rtx_count = 0;
@@ -2168,6 +2208,27 @@ static int start_tx_enquiry(struct lapm_state *l)
 	l->rtx_count = 1;
 	l->retrain_poll = 1;
 	return 0;
+}
+
+void modem_ec_diag_state(const struct modem *m, char *text, size_t size)
+{
+	static const char *const names[] = { "idle", "estab", "data", "disc" };
+	if (text == NULL || size == 0)
+		return;
+	if (m == NULL || !m->cfg.ec || m->put_bits != modem_hdlc_put_bits) {
+		snprintf(text, size, "lapm=off");
+		return;
+	}
+	const struct lapm_state *l = &m->ec.lapm;
+	/* Recovery and flow-control fields appear only when set. */
+	snprintf(text, size, "lapm=%s%s va=%u vs=%u vr=%u out=%u%s%.0d%s%.0u%s%.0u%s%s%s",
+		l->state >= LAPM_IDLE && l->state <= LAPM_DISC ? names[l->state] : "?",
+		xid_pending(l) ? "+xid" : "", l->va, l->vs, l->vr, (l->vs - l->va) & 0x7f,
+		l->rtx_count ? " rtx=" : "", l->rtx_count,
+		l->retrain_poll ? " rp=" : "", (unsigned)l->retrain_poll,
+		l->stalled_polls ? " sp=" : "", (unsigned)l->stalled_polls,
+		l->stalled_retrain ? " stalled" : "",
+		l->busy ? " busy" : "", l->peer_busy ? " pbusy" : "");
 }
 
 bool modem_ec_verify_tx(struct modem *m)

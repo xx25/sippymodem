@@ -311,6 +311,32 @@ struct lapm_state {
 };
 
 
+/* Field diagnostics (sippymodem fork). Counters and a small text ring that
+ * the application drains into its log. Nothing here changes modem behaviour. */
+enum { MODEM_DIAG_RECORDS = 32, MODEM_DIAG_TEXT = 240 };
+
+struct modem_link_counters {
+	uint32_t rx_frames, rx_bad_fcs, rx_abort, rx_short, rx_overflow;
+	uint32_t i_tx, i_retx, i_rx, i_seq_error;
+	uint32_t rr_rx, rnr_rx, rej_rx, rej_tx, polls_tx, t401, t403;
+	uint32_t gaps; /* runs of erased receive samples */
+	uint64_t erased_samples;
+};
+
+struct modem_diag {
+	unsigned head, count, dropped;
+	char text[MODEM_DIAG_RECORDS][MODEM_DIAG_TEXT];
+	/* Everything from here on is per call; the ring above outlives a call
+	 * so that records queued at its end are still drained. */
+	struct modem_link_counters total, mark;
+	uint64_t last_line_sample, last_rx_frame_sample;
+	uint64_t retrain_start_sample, retrain_end_sample, retrain_cause_sample;
+	const char *retrain_cause;
+	unsigned tx_bps, rx_bps, retrains;
+	uint8_t next_new_ns;
+	bool training, linked, ever_linked, rx_seen, in_gap, in_t403, ended;
+};
+
 /* Latest accepted attempt, retained after teardown and reset. Diagnostic text
  * is copied while its datapump still exists; this owns no signaling pointers. */
 struct modem_call_report {
@@ -527,6 +553,7 @@ struct modem {
 	unsigned int disconnect_sequence;
 	bool disconnect_local;
 	struct modem_call_report call_report;
+	struct modem_diag diag;
 	/* dsp info data */
 	struct dsp_info dsp_info;
 };
@@ -575,6 +602,43 @@ struct modem_progress {
 extern void modem_get_progress(const struct modem *m, struct modem_progress *progress);
 /* Retain the earliest cause; reason must be a process-lifetime literal. */
 extern void modem_note_disconnect(struct modem *m, bool local, const char *reason);
+/* Field diagnostics: append a record, drain one (false when empty), and let
+ * the periodic link summary and retrain detection run. The application calls
+ * modem_diag_tick and drains after each media step. */
+extern void modem_diag(struct modem *m, const char *format, ...)
+	__attribute__((format(printf, 2, 3)));
+extern bool modem_diag_take(struct modem *m, char *text, size_t size);
+extern void modem_diag_tick(struct modem *m);
+/* Inline so that framing and data-pump objects linked without modem.c (as
+ * several unit tests do) can still record. */
+/* Name the local reason for a retrain just requested; it is reported with the
+ * retrain that starts within a second, and otherwise forgotten. */
+static inline void modem_diag_retrain_cause(struct modem *m, const char *cause)
+{
+	if (m == NULL || m->diag.training)
+		return;
+	m->diag.retrain_cause = cause;
+	m->diag.retrain_cause_sample = m->count;
+}
+
+/* Milliseconds since the last received frame, or -1 before the first. */
+static inline long modem_diag_rx_age_ms(const struct modem *m)
+{
+	if (m == NULL || !m->diag.rx_seen || (uint64_t)m->count < m->diag.last_rx_frame_sample)
+		return m == NULL || !m->diag.rx_seen ? -1 : 0;
+	return (long)(((uint64_t)m->count - m->diag.last_rx_frame_sample) * 1000u / MODEM_RATE);
+}
+
+/* A received frame, for the age above (HDLC and DS0 framing alike). */
+static inline void modem_diag_rx_frame(struct modem *m)
+{
+	if (m == NULL)
+		return;
+	m->diag.last_rx_frame_sample = m->count;
+	m->diag.rx_seen = true;
+}
+/* One-line LAPM state for diagnostics (modem_ec.c). */
+extern void modem_ec_diag_state(const struct modem *m, char *text, size_t size);
 /* Refresh active negotiated facts; completed reports remain immutable. */
 extern bool modem_get_call_report(struct modem *m, struct modem_call_report *report);
 extern void modem_set_caller_number(struct modem *m, const char *number);

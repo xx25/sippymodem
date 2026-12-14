@@ -987,6 +987,19 @@ void modem_hdlc_receive_gap(struct modem *m, uint64_t end_sample)
 static void hdlc_observe_receive(struct modem *m, unsigned events)
 {
 	struct hdlc_receive_health *health = &m->packer.hdlc.receive_health;
+	struct modem_link_counters *c = &m->diag.total;
+	if (events & HDLC_RX_FRAME) {
+		++c->rx_frames;
+		modem_diag_rx_frame(m);
+	}
+	if (events & HDLC_RX_BAD_FCS)
+		++c->rx_bad_fcs;
+	if (events & HDLC_RX_ABORT)
+		++c->rx_abort;
+	if (events & (HDLC_RX_SHORT | HDLC_RX_PARTIAL))
+		++c->rx_short;
+	if (events & HDLC_RX_OVERFLOW)
+		++c->rx_overflow;
 	if (m->count < health->quarantine)
 		return;
 	if (events & (HDLC_RX_PARTIAL | HDLC_RX_SHORT | HDLC_RX_BAD_FCS |

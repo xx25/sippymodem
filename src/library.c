@@ -203,6 +203,17 @@ static void log_progress(struct sippymodem_line *line)
 	line->log_time = line->server->now;
 }
 
+/* Field diagnostics: the modem's counters and retrain events, one log line
+ * per record. They run whatever the line's debug setting. */
+static void log_diagnostics(struct sippymodem_line *line)
+{
+	struct modem *modem = line_modem(line);
+	char text[MODEM_DIAG_TEXT];
+	modem_diag_tick(modem);
+	while (modem_diag_take(modem, text, sizeof(text)))
+		log_line(line, SIPPYMODEM_LOG_INFO, "diag %s", text);
+}
+
 static void emit(struct sippymodem_line *line, enum sippymodem_event_type type)
 {
 	struct sippymodem_server *server = line->server;
@@ -305,6 +316,7 @@ static enum sippymodem_result end_call(struct sippymodem_line *line, enum sippym
 			result = SIPPYMODEM_ERROR;
 	}
 	line->status.sip_state = SIPPYMODEM_SIP_IDLE;
+	log_diagnostics(line);
 	synchronize(line);
 	if (line->terminal_due) {
 		line->terminal_due = false;
@@ -1187,6 +1199,7 @@ static bool collect_media(struct sippymodem_line *line, bool wait)
 		end_call(line, SIPPYMODEM_DISCONNECT_MODEM);
 	synchronize(line);
 	log_progress(line);
+	log_diagnostics(line);
 	if (line->finish_requested && line->status.ready)
 		line->finish_pending = modem_finish_transmit(modem);
 	if (line->terminal_due && !modem->started) {
@@ -1248,6 +1261,8 @@ enum sippymodem_result sippymodem_process(struct sippymodem_server *server,
 		}
 		if (line->active && line->attempt_deadline != 0 && now_ns >= line->attempt_deadline)
 			end_call(line, SIPPYMODEM_DISCONNECT_TIMEOUT);
+		/* Records from signaling-only endings (no media job ran). */
+		log_diagnostics(line);
 		if (now_ns >= line->media_deadline || media_read_ready(line)) {
 			(void)modem_host_prepare_media(line_host(line));
 			synchronize(line);

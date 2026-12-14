@@ -263,6 +263,20 @@ void modem_note_disconnect(struct modem *modem, bool local, const char *reason)
 	++modem->disconnect_sequence;
 }
 
+/* Field diagnostics are covered by test_native_core; the runtime only drains. */
+void modem_diag_tick(struct modem *modem)
+{
+	(void)modem;
+}
+
+bool modem_diag_take(struct modem *modem, char *text, size_t size)
+{
+	(void)modem;
+	(void)text;
+	(void)size;
+	return false;
+}
+
 int modem_report_remote_call_end(struct modem *modem)
 {
 	capture.remote_ends++;

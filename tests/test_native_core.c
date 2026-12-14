@@ -767,6 +767,186 @@ static bool test_ato1_waits_for_datapump_retrain(void)
 	return true;
 }
 
+/* Field diagnostics: the ring keeps the newest records and reports what it
+ * dropped, and a DTE retrain is reported with its initiator and its end. */
+static bool take_diag_containing(struct modem *modem, const char *needle, char *found, size_t size)
+{
+	char text[MODEM_DIAG_TEXT];
+	while (modem_diag_take(modem, text, sizeof(text)))
+		if (strstr(text, needle) != NULL) {
+			snprintf(found, size, "%s", text);
+			return true;
+		}
+	return false;
+}
+
+static bool test_diag_ring_and_retrain_initiator(void)
+{
+	enum { TEST_STATE_COMMAND_ONLINE = 6 };
+	struct modem_driver driver = {
+		.name = "diagnostics test",
+		.start = unused_start,
+		.stop = unused_stop,
+		.ioctl = unused_control,
+	};
+	struct dp_operations operations = {
+		.name = "diagnostics test",
+		.create = create_retrain_dp,
+		.delete = delete_retrain_dp,
+		.process = process_retrain_dp,
+		.retrain = request_retrain_dp,
+	};
+	int16_t receive[MODEM_FRAG] = { 0 };
+	int16_t transmit[MODEM_FRAG];
+	char text[MODEM_DIAG_TEXT];
+	char retrain[] = "ATO1";
+
+	memset(&retrain_dp, 0, sizeof(retrain_dp));
+	call_progress_override = &operations;
+	struct modem *modem = create_compat_modem(&driver, "diagnostics test");
+	CHECK(modem != NULL && modem_dial(modem) == 0, "diagnostics test call did not start");
+	CHECK(!modem_diag_take(modem, text, sizeof(text)), "a new call began with diagnostics queued");
+
+	for (unsigned i = 0; i < MODEM_DIAG_RECORDS + 5; ++i)
+		modem_diag(modem, "record %u", i);
+	CHECK(modem_diag_take(modem, text, sizeof(text)) &&
+		      strcmp(text, "diag-dropped records=5") == 0,
+	      "overflow was not reported first: %s", text);
+	CHECK(modem_diag_take(modem, text, sizeof(text)) && strstr(text, "record 5") != NULL &&
+		      strncmp(text, "t=", 2) == 0,
+	      "the ring did not keep the newest records: %s", text);
+	unsigned remaining = 0;
+	while (modem_diag_take(modem, text, sizeof(text)))
+		++remaining;
+	CHECK(remaining == MODEM_DIAG_RECORDS - 1 && strstr(text, "record 36") != NULL,
+	      "the ring lost records: %u, last %s", remaining, text);
+
+	char long_text[MODEM_DIAG_TEXT * 2];
+	memset(long_text, 'x', sizeof(long_text) - 1);
+	long_text[sizeof(long_text) - 1] = '\0';
+	modem_diag(modem, "%s", long_text);
+	CHECK(modem_diag_take(modem, text, sizeof(text)) && strlen(text) == MODEM_DIAG_TEXT - 1,
+	      "a long record was not truncated to one slot");
+	char small[8];
+	modem_diag(modem, "abcdefghijkl");
+	CHECK(modem_diag_take(modem, small, sizeof(small)) && strlen(small) == sizeof(small) - 1,
+	      "a small drain buffer was overrun");
+
+	modem->state = TEST_STATE_COMMAND_ONLINE;
+	modem->command = 1;
+	retrain_dp.process_result = DPSTAT_CONNECT;
+	modem_diag_tick(modem);
+	CHECK(!modem_diag_take(modem, text, sizeof(text)), "a stable link reported a retrain");
+	CHECK(process_at_command(modem, retrain) == 1 && retrain_dp.retrain_calls == 1,
+	      "ATO1 did not start a retrain");
+	modem_diag_tick(modem);
+	CHECK(take_diag_containing(modem, "retrain-start", text, sizeof(text)) &&
+		      strstr(text, "n=1 by=dte") != NULL,
+	      "a DTE retrain was not reported with its initiator: %s", text);
+	modem_diag_tick(modem);
+	CHECK(!modem_diag_take(modem, text, sizeof(text)), "one retrain was reported twice");
+	modem_process(modem, receive, transmit, MODEM_FRAG);
+	modem_diag_tick(modem);
+	CHECK(take_diag_containing(modem, "retrain-end", text, sizeof(text)) &&
+		      strstr(text, "n=1 took_ms=") != NULL,
+	      "the retrain end was not reported: %s", text);
+
+	/* A local request older than a second does not name a later retrain. */
+	modem_diag_retrain_cause(modem, "dte");
+	modem->count += 2u * MODEM_RATE;
+	retrain_dp.datapump.status = DPSTAT_OK;
+	modem_diag_tick(modem);
+	CHECK(take_diag_containing(modem, "retrain-start", text, sizeof(text)) &&
+		      strstr(text, "n=2 by=datapump") != NULL,
+	      "a stale request named a data-pump retrain: %s", text);
+	/* A request made while training joins that retrain; it names no later one. */
+	modem_diag_retrain_cause(modem, "dte");
+	CHECK(modem->diag.retrain_cause == NULL, "a request during training was kept");
+	retrain_dp.datapump.status = DPSTAT_CONNECT;
+	modem_diag_tick(modem);
+	CHECK(take_diag_containing(modem, "retrain-end", text, sizeof(text)) &&
+		      strstr(text, "n=2") != NULL,
+	      "the second retrain end was not reported: %s", text);
+
+	/* A retrain that ends with the call is reported as abandoned. */
+	retrain_dp.datapump.status = DPSTAT_OK;
+	modem_diag_tick(modem);
+	CHECK(take_diag_containing(modem, "retrain-start", text, sizeof(text)) &&
+		      strstr(text, "n=3") != NULL, "the third retrain was not reported: %s", text);
+	modem->state = 1; /* idle: no longer connected */
+	modem_diag_tick(modem);
+	CHECK(take_diag_containing(modem, "retrain-abandoned", text, sizeof(text)) &&
+		      strstr(text, "n=3") != NULL,
+	      "a retrain cut short by the call end was not reported: %s", text);
+	retrain_dp.datapump.status = DPSTAT_CONNECT;
+	modem->state = TEST_STATE_COMMAND_ONLINE;
+
+	/* A crowded counter line continues in a second record; no number is cut. */
+	modem->cfg.ec = 1;
+	modem->put_bits = modem_hdlc_put_bits;
+	modem->diag.retrain_end_sample = 0;
+	while (modem_diag_take(modem, text, sizeof(text)))
+		;
+	modem_diag_tick(modem);
+	uint32_t *counters[] = {
+		&modem->diag.total.rx_bad_fcs, &modem->diag.total.rx_abort, &modem->diag.total.rx_short,
+		&modem->diag.total.rx_overflow, &modem->diag.total.i_retx, &modem->diag.total.i_seq_error,
+		&modem->diag.total.rr_rx, &modem->diag.total.rnr_rx, &modem->diag.total.rej_rx,
+		&modem->diag.total.rej_tx, &modem->diag.total.polls_tx, &modem->diag.total.t401,
+		&modem->diag.total.t403, &modem->diag.total.gaps,
+	};
+	for (size_t i = 0; i < ARRAY_LENGTH(counters); ++i)
+		*counters[i] += 1234567u;
+	modem->diag.total.erased_samples += (uint64_t)MODEM_RATE * 1234567u;
+	modem->count += 61u * MODEM_RATE;
+	modem_diag_tick(modem);
+	char joined[2 * MODEM_DIAG_TEXT] = "";
+	unsigned records = 0;
+	while (modem_diag_take(modem, text, sizeof(text))) {
+		CHECK(strlen(text) < MODEM_DIAG_TEXT - 1, "a link record filled its slot: %s", text);
+		strncat(joined, text, sizeof(joined) - strlen(joined) - 1);
+		++records;
+	}
+	CHECK(records == 2 && strstr(joined, "link+") != NULL,
+	      "a crowded link line did not continue: %u records", records);
+	static const char *const names[] = { "fcs", "abt", "sh", "ov", "retx", "seq", "rr", "rnr",
+		"rejr", "rejt", "poll", "t401", "t403", "gap", "erased_ms" };
+	for (size_t i = 0; i < ARRAY_LENGTH(names); ++i) {
+		char expected[32];
+		snprintf(expected, sizeof(expected), " %s=+1234567", names[i]);
+		CHECK(strstr(joined, expected) != NULL, "counter %s was cut or lost: %s", names[i], joined);
+	}
+	modem->cfg.ec = 0;
+	modem->put_bits = NULL;
+
+	modem_note_disconnect(modem, false, "test end");
+	CHECK(take_diag_containing(modem, "end local=0 retrains=3", text, sizeof(text)) &&
+		      strstr(text, "reason=test end") != NULL,
+	      "the call end summary was not recorded: %s", text);
+	modem_finish_call_report(modem, true, "host end", 3);
+	CHECK(!modem_diag_take(modem, text, sizeof(text)), "the call end summary was recorded twice");
+
+	/* A host that ends the call first still gets the summary. */
+	CHECK(modem_stop_now(modem) == 0, "diagnostics test data pump did not stop");
+	memset(&retrain_dp, 0, sizeof(retrain_dp));
+	CHECK(modem_dial(modem) == 0, "second diagnostics call did not start");
+	modem_diag(modem, "queued");
+	modem_finish_call_report(modem, true, "host end", 3);
+	CHECK(take_diag_containing(modem, "end local=1 retrains=0", text, sizeof(text)) &&
+		      strstr(text, "reason=host end") != NULL,
+	      "a host-ended call lost its summary: %s", text);
+	modem_diag(modem, "left over");
+	CHECK(modem_stop_now(modem) == 0, "second diagnostics data pump did not stop");
+	memset(&retrain_dp, 0, sizeof(retrain_dp));
+	CHECK(modem_dial(modem) == 0, "third diagnostics call did not start");
+	CHECK(take_diag_containing(modem, "left over", text, sizeof(text)),
+	      "a new call erased records queued at the end of the last one");
+	CHECK(modem_stop_now(modem) == 0, "diagnostics test data pump did not stop");
+	modem_delete(modem);
+	call_progress_override = NULL;
+	return true;
+}
+
 static unsigned int hangup_driver_stop_calls;
 
 static int count_hangup_driver_stop(struct modem *modem)
@@ -8541,6 +8721,9 @@ static bool test_lapm_idle_supervision(void)
 		      l->rtx_count == 1 && m->bit_timer == 36000 &&
 		      m->bit_timer_func != idle_timeout && !modem_ec_take_retrain_request(m),
 		      "idle expiry did not enter ordinary enquiry recovery");
+		CHECK(m->diag.total.t403 == 1 && m->diag.total.t401 == 0,
+		      "an idle enquiry was counted as a T401 expiry: t403=%u t401=%u",
+		      m->diag.total.t403, m->diag.total.t401);
 		outgoing = m->packer.hdlc.get_tx_frame(l);
 		CHECK(outgoing != NULL && outgoing->buf[0] == l->cmd_addr &&
 		      outgoing->buf[1] == 1 && outgoing->buf[2] == 1,
@@ -8559,6 +8742,9 @@ static bool test_lapm_idle_supervision(void)
 		      l->rtx_count == 2 && l->va == l->vs &&
 		      modem_ec_take_retrain_request(m) && !modem_ec_take_retrain_request(m),
 		      "unanswered idle polls did not request one physical recovery");
+		CHECK(m->diag.total.t403 == 1 && m->diag.total.t401 == 1 && m->diag.total.polls_tx >= 1,
+		      "an unanswered enquiry was not counted as a T401 expiry: t403=%u t401=%u polls=%u",
+		      m->diag.total.t403, m->diag.total.t401, m->diag.total.polls_tx);
 		CHECK(modem_ec_resume_after_retrain(m, MODEM_REFRAME_BOTH) == 0 && l->retrain_poll &&
 		      !l->peer_busy && l->rtx_count == 2 && l->stalled_retrain,
 		      "idle retrain did not resynchronize its outstanding enquiry");
@@ -12600,6 +12786,8 @@ int main(void)
 	} tests[] = {
 		{ "duplex link timer accounting",
 		  test_bit_timers_follow_duplex_time },
+		{ "field diagnostics ring and retrain initiator",
+		  test_diag_ring_and_retrain_initiator },
 		{ "erased receive bit clock", test_erasure_receive_clock },
 		{ "erased receive HDLC resynchronization", test_erasure_receive_framing },
 		{ "instance-owned modem events",

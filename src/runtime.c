@@ -279,6 +279,8 @@ enum modem_runtime_result modem_runtime_open(
 	return MODEM_RUNTIME_SESSION_ERROR;
 }
 
+static void trace_diagnostics(struct modem_runtime *runtime);
+
 enum modem_runtime_result modem_runtime_close(
 	struct modem_runtime *runtime)
 {
@@ -292,6 +294,7 @@ enum modem_runtime_result modem_runtime_close(
 	stop_result = modem_report_remote_call_end(runtime->modem);
 	if (runtime->modem->started)
 		stop_result = modem_stop_now(runtime->modem);
+	trace_diagnostics(runtime);
 	trace_disconnect(runtime);
 	if (modem_host_is_open(runtime->host))
 		runtime->last_session_result =
@@ -490,9 +493,28 @@ static void format_link_rate(char *text, size_t size, unsigned bps, double baud)
 	snprintf(text, size, "%sbps/%sbaud", bits, symbols);
 }
 
+static void trace_diagnostics(struct modem_runtime *runtime)
+{
+	char text[MODEM_DIAG_TEXT];
+	char line[MODEM_DIAG_TEXT + 8];
+	modem_diag_tick(runtime->modem);
+	while (modem_diag_take(runtime->modem, text, sizeof(text))) {
+		if (!runtime->trace_enabled)
+			continue;
+		int length = snprintf(line, sizeof(line), "DIAG %s\n", text);
+		if (length <= 0 || (size_t)length >= sizeof(line))
+			continue;
+		struct sip_trace_record record = {
+			.origin = SIP_TRACE_ADAPTER, .level = 3, .data = line, .size = (size_t)length,
+		};
+		trace_signaling(NULL, &record);
+	}
+}
+
 static void trace_call(struct modem_runtime *runtime, uint64_t now_ns)
 {
 	struct audio_levels levels;
+	trace_diagnostics(runtime);
 	if (!runtime->trace_enabled || !modem_host_is_open(runtime->host))
 		return;
 	const struct dp *dp = runtime->modem->dp;
