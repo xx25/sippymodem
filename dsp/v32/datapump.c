@@ -10,6 +10,7 @@
 #include "datapump_timing.h"
 #include "data_path.h"
 #include "data_quality.h"
+#include "data_diag.h"
 #include "echo_training.h"
 #include "end_path.h"
 #include "modem.h"
@@ -25,10 +26,14 @@
 #include "trellis.h"
 #include "v8_datapump.h"
 
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define ARRAY_LENGTH(array) (sizeof(array) / sizeof((array)[0]))
 
 /* Each endpoint owns one continuous transmit-reference and fixed receive lane
  * across line turnaround, receiver training, and online data. */
@@ -36,6 +41,16 @@ enum {
 	V32_TRANSMIT_AMPLITUDE = 12000,
 	V32_CARRIER_LOSS_SAMPLES = MODEM_RATE / 5,
 	V32_ONLINE_CLEARDOWN_SYMBOLS = 3 * V32_CLEARDOWN_SYMBOLS,
+	/* Diagnostics: the training-sequence SNR is read over the last 256T
+	 * the receiver saw of it, from snapshots taken once per process call. */
+	V32_DIAG_TRN_SYMBOLS = 256,
+	V32_DIAG_TRN_SNAPSHOTS = 32,
+	/* The ERLE window and the snapshots that must cover it: a snapshot per
+	 * process call, 5 ms fragments in practice. */
+	V32_DIAG_ERLE_SAMPLES = MODEM_RATE / 10,
+	V32_DIAG_ECHO_SNAPSHOTS = 32,
+	/* At most one control-signal line a second. */
+	V32_DIAG_CONTROL_GAP_SAMPLES = MODEM_RATE,
 };
 
 enum v32_fixed_stage {
@@ -87,6 +102,39 @@ struct v32_fixed_path {
 	enum v32_fixed_stage stage;
 };
 
+struct v32_diag_snapshot {
+	uint64_t epoch;
+	uint64_t error_energy;
+	uint64_t ideal_energy;
+};
+
+/* Field evidence about each training and about data mode; nothing here
+ * changes what the modem does. */
+struct v32_training_diag {
+	unsigned long start_sample;
+	unsigned long stage_since;
+	uint32_t stage_ms[V32_FIXED_ONLINE_CLEARDOWN + 1];
+	struct v32_diag_snapshot trn[V32_DIAG_TRN_SNAPSHOTS];
+	uint16_t r_word[3]; /* R1, R2, R3 as heard or sent, raw. */
+	/* Echo training: canceller energies per media step, the best 100 ms
+	 * echo return loss enhancement seen (the end of the stage can overlap
+	 * the far modem's start), and where the far window was left. */
+	double echo_in[V32_DIAG_ECHO_SNAPSHOTS];
+	double echo_out[V32_DIAG_ECHO_SNAPSHOTS];
+	uint64_t echo_at[V32_DIAG_ECHO_SNAPSHOTS];
+	int16_t erle_q4;
+	uint16_t echo_far_symbols;
+	int16_t trn_snr_q4;
+	uint16_t trn_symbols;
+	uint16_t trainings;
+	uint8_t trn_count;
+	uint8_t trn_next;
+	uint8_t echo_count;
+	uint8_t echo_next;
+	bool logged; /* A v32-train record was written for this training. */
+	enum v32_fixed_stage stage;
+};
+
 struct v32_datapump {
 	struct dp dp;
 	struct qam_modulator modulator;
@@ -99,6 +147,22 @@ struct v32_datapump {
 	struct qam_point transmit_point;
 	struct training_session training;
 	struct v32_data_quality quality;
+	struct v32_data_diag diag;
+	struct v32_training_diag training_diag;
+	uint64_t diag_error_mark;
+	uint64_t diag_suspended_mark;
+	uint64_t diag_ideal_mark;
+	/* Samples this datapump has processed: the diagnostics clock. The
+	 * modem's own count advances once per media frame, four fragments. */
+	uint64_t diag_samples;
+	unsigned long control_logged_sample;
+	uint16_t control_unlogged;
+	uint8_t peer_rates;
+	bool loss_refusal_logged;
+	/* The open bad run was already reported by a v32-loss record. */
+	bool loss_logged;
+	/* far_off_ms counts from the end of warm-up, as the windows do. */
+	bool suspended_mark_armed;
 	uint32_t missing_carrier_samples;
 	uint16_t caller_s_extension_symbols;
 	uint16_t cleardown_symbols;
@@ -561,6 +625,26 @@ static int initialize_protocol(
 	datapump->trellis_encoder_initialized = false;
 	datapump->answerer_s_detected = false;
 	datapump->quality_retrain = false;
+	/* No data-mode evidence until the next link starts it: a run of bad
+	 * windows from the link before must not be reported again. */
+	datapump->diag = (struct v32_data_diag){ 0 };
+	datapump->loss_refusal_logged = false;
+	datapump->loss_logged = false;
+	datapump->control_logged_sample = 0;
+	datapump->control_unlogged = 0;
+	{
+		uint16_t trainings = datapump->training_diag.trainings;
+		unsigned long now = (unsigned long)datapump->diag_samples;
+
+		datapump->training_diag = (struct v32_training_diag){
+			.start_sample = now,
+			.stage_since = now,
+			.trn_snr_q4 = V32_DIAG_NO_SNR,
+			.erle_q4 = V32_DIAG_NO_SNR,
+			.trainings = (uint16_t)(trainings + 1u),
+			.stage = V32_FIXED_OFF,
+		};
+	}
 	return 0;
 }
 
@@ -620,11 +704,16 @@ static struct dp *create_v32(
 	return &datapump->dp;
 }
 
+static void diag_flush(struct v32_datapump *datapump, const char *why);
+
 static int prepare_retrain(
 	struct v32_datapump *datapump, enum training_origin origin,
 	bool quality_retrain)
 {
 	uint8_t rates = datapump->startup.supported_rates;
+
+	diag_flush(datapump, quality_retrain ? "yes" :
+		origin == TRAINING_LOCAL_RETRAIN ? "local" : "peer");
 
 	/* A failed data rate is not made more usable by offering it again.
 	 * Keep every permitted lower choice, or retain the selected rate when
@@ -671,6 +760,7 @@ static int delete_v32(struct dp *dp)
 
 	if (datapump == NULL)
 		return -1;
+	diag_flush(datapump, "end");
 	datapump->dp.dp_data = NULL;
 	free(datapump);
 	return 0;
@@ -1280,6 +1370,376 @@ static unsigned int selected_bit_rate(
 	}
 }
 
+
+static unsigned int capability_bps(uint8_t rate)
+{
+	switch (v32_rate_highest(rate)) {
+	case V32_RATE_CAPABILITY_4800: return V32_4800_BIT_RATE;
+	case V32_RATE_CAPABILITY_7200: return V32_7200_BIT_RATE;
+	case V32_RATE_CAPABILITY_9600: return V32_9600_BIT_RATE;
+	case V32_RATE_CAPABILITY_12000: return V32_12000_BIT_RATE;
+	case V32_RATE_CAPABILITY_14400: return V32_14400_BIT_RATE;
+	default: return 0;
+	}
+}
+
+static const char *stage_label(enum v32_fixed_stage stage)
+{
+	switch (stage) {
+	case V32_FIXED_OFF: return "start";
+	case V32_FIXED_CALLER_CONDITIONING: return "trn";
+	case V32_FIXED_CALLER_RATE_OFFER: return "r1";
+	case V32_FIXED_CALLER_RATE_DRAIN: return "drain";
+	case V32_FIXED_CALLER_ECHO: return "echo";
+	case V32_FIXED_CALLER_SECOND_CONDITIONING: return "trn2";
+	case V32_FIXED_CALLER_SELECTION: return "r3";
+	case V32_FIXED_CALLER_END: return "e";
+	case V32_FIXED_ANSWERER_INITIAL_ECHO: return "echo";
+	case V32_FIXED_ANSWERER_CONDITIONING: return "trn";
+	case V32_FIXED_ANSWERER_RATE: return "r2";
+	case V32_FIXED_ANSWERER_SECOND_CONDITIONING: return "trn2";
+	case V32_FIXED_ANSWERER_END: return "e";
+	case V32_FIXED_ANSWERER_CLEARDOWN_CONDITIONING: return "clr-trn";
+	case V32_FIXED_ANSWERER_CLEARDOWN: return "clr";
+	case V32_FIXED_B1: return "b1";
+	case V32_FIXED_DATA: return "data";
+	case V32_FIXED_ONLINE_CLEARDOWN: return "clr-online";
+	}
+	return "?";
+}
+
+static bool stage_trains_echo(enum v32_fixed_stage stage)
+{
+	return stage == V32_FIXED_CALLER_ECHO ||
+	       stage == V32_FIXED_ANSWERER_INITIAL_ECHO;
+}
+
+static bool stage_receives_training(enum v32_fixed_stage stage)
+{
+	return stage == V32_FIXED_CALLER_CONDITIONING ||
+	       stage == V32_FIXED_CALLER_SECOND_CONDITIONING ||
+	       stage == V32_FIXED_ANSWERER_CONDITIONING;
+}
+
+static unsigned long diag_now(const struct v32_datapump *datapump)
+{
+	return (unsigned long)datapump->diag_samples;
+}
+
+static unsigned long diag_ms(unsigned long samples)
+{
+	return samples * 1000ul / MODEM_RATE;
+}
+
+static const struct v32_equalizer *diag_equalizer(const struct v32_datapump *datapump)
+{
+	const struct v32_receive_path *receive =
+		fixed_path_receive_const(&datapump->fixed_path);
+
+	return receive != NULL ? &receive->equalizer : NULL;
+}
+
+/* The SNR over the last 256T of a training sequence just left, from the
+ * snapshot closest to 256 decisions back. */
+static void diag_finish_trn(struct v32_training_diag *training,
+	const struct v32_equalizer *equalizer)
+{
+	const struct v32_diag_snapshot *from = NULL;
+
+	if (equalizer == NULL || training->trn_count == 0)
+		return;
+	for (unsigned back = 1; back <= training->trn_count; ++back) {
+		const struct v32_diag_snapshot *snapshot = &training->trn[
+			(training->trn_next + V32_DIAG_TRN_SNAPSHOTS - back) %
+			V32_DIAG_TRN_SNAPSHOTS];
+		from = snapshot;
+		if (equalizer->epoch - snapshot->epoch >= V32_DIAG_TRN_SYMBOLS)
+			break;
+	}
+	uint64_t symbols = equalizer->epoch - from->epoch;
+	uint64_t error = equalizer->diag_error_energy - from->error_energy;
+	uint64_t ideal = equalizer->diag_ideal_energy - from->ideal_energy;
+	training->trn_count = 0;
+	training->trn_next = 0;
+	if (symbols == 0 || ideal == 0)
+		return;
+	training->trn_symbols = symbols > UINT16_MAX ? UINT16_MAX : (uint16_t)symbols;
+	if (error >= ideal)
+		training->trn_snr_q4 = V32_DIAG_NO_SNR;
+	else if (error == 0)
+		training->trn_snr_q4 = 60 * 16;
+	else
+		training->trn_snr_q4 = (int16_t)lround(160.0 *
+			log10((double)ideal / (double)error));
+}
+
+static const struct v32_echo_canceller *diag_canceller(const struct v32_datapump *datapump)
+{
+	const struct v32_receive_path *receive =
+		fixed_path_receive_const(&datapump->fixed_path);
+
+	return receive != NULL ? &receive->echo.echo : NULL;
+}
+
+/* Where the far predictor window starts now, in symbols behind the
+ * transmit point; zero when no canceller is running. */
+static unsigned diag_far_symbols(const struct v32_datapump *datapump)
+{
+	const struct v32_echo_canceller *canceller = diag_canceller(datapump);
+
+	return canceller != NULL ? (unsigned)canceller->near_delay_symbols +
+		canceller->round_trip_symbols : 0u;
+}
+
+static uint64_t diag_suspended_samples(const struct v32_datapump *datapump)
+{
+	const struct v32_echo_canceller *canceller = diag_canceller(datapump);
+
+	return canceller != NULL ? canceller->diag_far_suspended_samples : 0u;
+}
+
+static void diag_track_echo(struct v32_training_diag *training,
+	const struct v32_echo_canceller *canceller, uint64_t now)
+{
+	unsigned next = training->echo_next;
+
+	training->echo_in[next] = canceller->diag_received_energy;
+	training->echo_out[next] = canceller->diag_cleaned_energy;
+	training->echo_at[next] = now;
+	training->echo_next = (uint8_t)((next + 1u) % V32_DIAG_ECHO_SNAPSHOTS);
+	if (training->echo_count < V32_DIAG_ECHO_SNAPSHOTS)
+		++training->echo_count;
+	/* The newest snapshot at least 100 ms older than this one. */
+	for (unsigned back = 1; back < training->echo_count; ++back) {
+		unsigned from = (next + V32_DIAG_ECHO_SNAPSHOTS - back) % V32_DIAG_ECHO_SNAPSHOTS;
+
+		if (now - training->echo_at[from] < V32_DIAG_ERLE_SAMPLES)
+			continue;
+		double in = training->echo_in[next] - training->echo_in[from];
+		double out = training->echo_out[next] - training->echo_out[from];
+		if (!(in > 0.0) || !(out >= 0.0))
+			return;
+		double db = out > 0.0 ? 10.0 * log10(in / out) : 60.0;
+		if (db > 60.0)
+			db = 60.0;
+		int16_t q4 = (int16_t)lround(db * 16.0);
+		if (training->erle_q4 == V32_DIAG_NO_SNR || q4 > training->erle_q4)
+			training->erle_q4 = q4;
+		return;
+	}
+}
+
+/* Called once per process call: time in each stage, and snapshots while a
+ * training sequence is being received or the canceller trains. */
+static void diag_track_stage(struct v32_datapump *datapump)
+{
+	struct v32_training_diag *training = &datapump->training_diag;
+	enum v32_fixed_stage stage = datapump->fixed_path.stage;
+	unsigned long now = diag_now(datapump);
+	const struct v32_equalizer *equalizer = diag_equalizer(datapump);
+	const struct v32_echo_canceller *canceller = diag_canceller(datapump);
+
+	if (stage != training->stage) {
+		if ((unsigned)training->stage < ARRAY_LENGTH(training->stage_ms))
+			training->stage_ms[training->stage] +=
+				(uint32_t)diag_ms(now - training->stage_since);
+		if (stage_receives_training(training->stage))
+			diag_finish_trn(training, equalizer);
+		if (stage_trains_echo(training->stage)) {
+			training->echo_far_symbols = (uint16_t)diag_far_symbols(datapump);
+			training->echo_count = 0;
+			training->echo_next = 0;
+		}
+		training->stage = stage;
+		training->stage_since = now;
+	}
+	if (stage_trains_echo(stage) && canceller != NULL)
+		diag_track_echo(training, canceller, datapump->diag_samples);
+	if (stage_receives_training(stage) && equalizer != NULL) {
+		training->trn[training->trn_next] = (struct v32_diag_snapshot){
+			.epoch = equalizer->epoch,
+			.error_energy = equalizer->diag_error_energy,
+			.ideal_energy = equalizer->diag_ideal_energy,
+		};
+		training->trn_next = (uint8_t)((training->trn_next + 1u) %
+			V32_DIAG_TRN_SNAPSHOTS);
+		if (training->trn_count < V32_DIAG_TRN_SNAPSHOTS)
+			++training->trn_count;
+	}
+}
+
+/* One line per completed training: who offered what, what was chosen, the
+ * training-sequence SNR, and where the time went. */
+static void diag_log_training(struct v32_datapump *datapump, unsigned int bit_rate)
+{
+	struct v32_training_diag *training = &datapump->training_diag;
+	char phases[128];
+	size_t used = 0;
+
+	diag_track_stage(datapump);
+	if (bit_rate == 0) {
+		/* A training that stopped: count the stage it stopped in. */
+		unsigned long now = diag_now(datapump);
+
+		if ((unsigned)training->stage < ARRAY_LENGTH(training->stage_ms))
+			training->stage_ms[training->stage] +=
+				(uint32_t)diag_ms(now - training->stage_since);
+		training->stage_since = now;
+		if (stage_receives_training(training->stage))
+			diag_finish_trn(training, diag_equalizer(datapump));
+	}
+	training->logged = true;
+	phases[0] = '\0';
+	for (unsigned stage = 0; stage < ARRAY_LENGTH(training->stage_ms); ++stage) {
+		if (training->stage_ms[stage] == 0 || used >= sizeof(phases))
+			continue;
+		int length = snprintf(phases + used, sizeof(phases) - used, "%s%s:%u",
+			used ? "," : "", stage_label((enum v32_fixed_stage)stage),
+			(unsigned)training->stage_ms[stage]);
+		if (length > 0)
+			used += (size_t)length;
+	}
+	modem_diag(datapump->dp.modem,
+		"v32-train n=%u %s rate=%u%s took_ms=%lu r1=0x%04x r2=0x%04x r3=0x%04x "
+		"trn=%.1f/%u erle=%.1f far=%u ceil=%u peer=%u %s",
+		(unsigned)training->trainings, datapump->caller ? "caller" : "answerer",
+		bit_rate, uses_trellis(datapump) ? "T" : "",
+		diag_ms(diag_now(datapump) - training->start_sample),
+		training->r_word[0], training->r_word[1], training->r_word[2],
+		v32_diag_tenths(training->trn_snr_q4) / 10.0, (unsigned)training->trn_symbols,
+		v32_diag_tenths(training->erle_q4) / 10.0,
+		(unsigned)training->echo_far_symbols,
+		capability_bps(datapump->startup.supported_rates),
+		capability_bps(datapump->peer_rates), phases);
+}
+
+static void diag_log_stats(char *text, size_t size, const struct v32_diag_stats *stats)
+{
+	/* Tenths as a double: an integer split loses the sign of -0.5. */
+	snprintf(text, size, "%.1f/%.1f/%.1f/%.1f n=%u lost=%u",
+		v32_diag_tenths(stats->mean_q4) / 10.0,
+		v32_diag_tenths(stats->p05_q4) / 10.0,
+		v32_diag_tenths(stats->p50_q4) / 10.0,
+		v32_diag_tenths(stats->min_q4) / 10.0,
+		(unsigned)stats->windows, (unsigned)stats->lost);
+}
+
+static void diag_log_events(struct v32_datapump *datapump,
+	const struct v32_diag_events *events)
+{
+	char stats[96];
+
+	if (events->period_ready) {
+		const struct v32_diag_period *period = &events->period;
+
+		uint64_t suspended = diag_suspended_samples(datapump);
+		unsigned long suspended_ms = 0;
+
+		/* No canceller in a cleardown stage: nothing to count, and the
+		 * mark stays for the next period. The canceller runs three
+		 * samples a symbol. */
+		if (diag_canceller(datapump) != NULL &&
+		    suspended >= datapump->diag_suspended_mark) {
+			suspended_ms = (unsigned long)((suspended - datapump->diag_suspended_mark) *
+				1000u / (3u * V32_CARRIER_SYMBOL_RATE));
+			datapump->diag_suspended_mark = suspended;
+		}
+		diag_log_stats(stats, sizeof(stats), &period->snr);
+		modem_diag(datapump->dp.modem,
+			"v32-q rate=%u win=%u bad=%u single=%u bursts=%u unlogged=%u "
+			"snr=%s far=%u far_off_ms=%lu ceil=%u peer=%u",
+			selected_bit_rate(datapump), (unsigned)period->windows,
+			(unsigned)period->bad, (unsigned)period->single_bad,
+			(unsigned)period->bursts, (unsigned)period->bursts_unlogged, stats,
+			diag_far_symbols(datapump), suspended_ms,
+			capability_bps(datapump->startup.supported_rates),
+			capability_bps(datapump->peer_rates));
+	}
+	if (events->burst_ready) {
+		char during[96];
+
+		diag_log_stats(stats, sizeof(stats), &events->burst.before);
+		diag_log_stats(during, sizeof(during), &events->burst.during);
+		modem_diag(datapump->dp.modem,
+			"v32-burst rate=%u ms=%u peak=%d thr=%u before=%s during=%s",
+			selected_bit_rate(datapump),
+			(unsigned)events->burst.windows * 100u,
+			(int)events->burst.peak_error, (unsigned)events->burst.threshold,
+			stats, during);
+	}
+}
+
+static void diag_log_loss(struct v32_datapump *datapump, const char *outcome)
+{
+	struct v32_diag_burst loss;
+	char stats[96], during[96];
+
+	if (!v32_data_diag_loss(&datapump->diag, &loss))
+		return;
+	diag_log_stats(stats, sizeof(stats), &loss.before);
+	diag_log_stats(during, sizeof(during), &loss.during);
+	modem_diag(datapump->dp.modem,
+		"v32-loss rate=%u ms=%u peak=%d thr=%u retrain=%s attempts=%u before=%s during=%s",
+		selected_bit_rate(datapump), (unsigned)loss.windows * 100u,
+		(int)loss.peak_error, (unsigned)loss.threshold, outcome,
+		(unsigned)datapump->quality.recovery.attempts, stats, during);
+	datapump->loss_logged = true;
+}
+
+/* Online control signals from the peer, at most one line a second. */
+static void diag_log_control(struct v32_datapump *datapump,
+	const struct v32_data_batch *batch)
+{
+	const char *what = NULL;
+	char detail[48] = "";
+
+	if (batch->cleardown_requested) {
+		what = "cleardown";
+	} else if (batch->rate_request.rates != 0) {
+		what = "r4";
+		snprintf(detail, sizeof(detail), " word=0x%04x top=%u",
+			batch->rate_request_word, capability_bps(batch->rate_request.rates));
+	} else if (batch->control_unanswered) {
+		/* A preamble-like event that carried no signal: the probe ran
+		 * out. Every opened probe ends in exactly one outcome, so the
+		 * outcome is what is logged. */
+		what = "none";
+	}
+	if (what == NULL)
+		return;
+	unsigned long now = diag_now(datapump);
+	bool always = batch->cleardown_requested || batch->rate_request.rates != 0;
+	if (!always && datapump->control_logged_sample != 0 &&
+	    now - datapump->control_logged_sample < V32_DIAG_CONTROL_GAP_SAMPLES) {
+		if (datapump->control_unlogged < UINT16_MAX)
+			++datapump->control_unlogged;
+		return;
+	}
+	modem_diag(datapump->dp.modem, "v32-control %s%s unlogged=%u", what, detail,
+		(unsigned)datapump->control_unlogged);
+	datapump->control_logged_sample = now ? now : 1;
+	datapump->control_unlogged = 0;
+}
+
+/* Before a retrain or the end of the call clears the evidence: an open bad
+ * run nobody reported (as v32-loss with retrain=<why>), the partial
+ * period, and a training that never reached data mode (rate=0). */
+static void diag_flush(struct v32_datapump *datapump, const char *why)
+{
+	struct v32_diag_events events;
+
+	if (datapump->dp.modem == NULL)
+		return;
+	if (datapump->diag.threshold != 0) {
+		if (!datapump->loss_logged && datapump->diag.run.windows >= 2)
+			diag_log_loss(datapump, why);
+		if (v32_data_diag_flush(&datapump->diag, &events))
+			diag_log_events(datapump, &events);
+	}
+	if (datapump->training_diag.trainings != 0 && !datapump->training_diag.logged)
+		diag_log_training(datapump, 0);
+}
+
 static int enter_link(struct v32_datapump *datapump)
 {
 	unsigned int bit_rate = selected_bit_rate(datapump);
@@ -1297,6 +1757,19 @@ static int enter_link(struct v32_datapump *datapump)
 	datapump->missing_carrier_samples = 0;
 	if (!v32_data_quality_start(&datapump->quality, bit_rate))
 		return -1;
+	/* Diagnostics never fail the link: a diag left unstarted logs nothing. */
+	(void)v32_data_diag_start(&datapump->diag, &datapump->quality);
+	{
+		const struct v32_equalizer *equalizer =
+			&datapump->fixed_path.owner.data.b1.receive.equalizer;
+
+		datapump->diag_error_mark = equalizer->diag_error_energy;
+		datapump->diag_ideal_mark = equalizer->diag_ideal_energy;
+		datapump->diag_suspended_mark = diag_suspended_samples(datapump);
+		datapump->suspended_mark_armed = false;
+	}
+	datapump->loss_refusal_logged = false;
+	diag_log_training(datapump, bit_rate);
 	return datapump_complete_training(&datapump->dp, &datapump->training) ? 0 : -1;
 }
 
@@ -1417,6 +1890,24 @@ static int finish_fixed_rate(
 		return -1;
 	enum v32_startup_result startup_result = v32_startup_note_rate_signal(
 		&next_startup, &handoff.offer);
+	{
+		/* R1 and R3 come from the answerer, R2 from the caller. */
+		struct v32_training_diag *training = &datapump->training_diag;
+		uint16_t heard = handoff.detector.locked_rate_word;
+
+		if (stage == V32_FIXED_ANSWERER_RATE) {
+			training->r_word[0] = datapump->startup.rate_word;
+			training->r_word[1] = heard;
+			training->r_word[2] = next_startup.rate_word;
+			datapump->peer_rates = handoff.offer.rates;
+		} else if (stage == V32_FIXED_CALLER_RATE_OFFER) {
+			training->r_word[0] = heard;
+			training->r_word[1] = next_startup.rate_word;
+			datapump->peer_rates = handoff.offer.rates;
+		} else {
+			training->r_word[2] = heard;
+		}
+	}
 	if (startup_result != V32_STARTUP_OK) {
 		if (startup_result == V32_STARTUP_NO_COMMON_RATE)
 			modem_note_disconnect(datapump->dp.modem, true,
@@ -1610,6 +2101,7 @@ static int receive_fixed_path_sample(
 			    &datapump->fixed_path.owner.data, sample,
 			    reference, &batch) != V32_DATA_PATH_OK)
 			return -1;
+		diag_log_control(datapump, &batch);
 		/* V.32bis 8, note 2: an R4 with no enabled common rate must
 		 * finish the exchange with at least 64T of E before clearing.
 		 * Keep the configured minimum and retained quality ceiling; do not
@@ -1627,12 +2119,55 @@ static int receive_fixed_path_sample(
 		}
 		if (deliver_fixed_batch(datapump, &batch) != 0)
 			return -1;
+		{
+			struct v32_diag_events events;
+
+			if (v32_data_diag_observe(&datapump->diag,
+				    equalizer->decision_error,
+				    (unsigned)(equalizer->epoch - previous_epoch),
+				    equalizer->diag_error_energy - datapump->diag_error_mark,
+				    equalizer->diag_ideal_energy - datapump->diag_ideal_mark,
+				    &events))
+				diag_log_events(datapump, &events);
+			datapump->diag_error_mark = equalizer->diag_error_energy;
+			datapump->diag_ideal_mark = equalizer->diag_ideal_energy;
+			if (!datapump->suspended_mark_armed &&
+			    datapump->diag.warmup_windows == 0) {
+				datapump->diag_suspended_mark = diag_suspended_samples(datapump);
+				datapump->suspended_mark_armed = true;
+			}
+		}
 		bool quality_retrain = !batch.retrain_requested &&
 			v32_data_quality_observe(&datapump->quality,
 				equalizer->decision_error,
 				(unsigned)(equalizer->epoch - previous_epoch));
+		{
+			/* A sustained loss the quality monitor's budget did not
+			 * retrain: today the link waits for LAPM to give up. */
+			struct v32_diag_burst loss;
+
+			if (!quality_retrain && !batch.retrain_requested &&
+			    !datapump->loss_refusal_logged &&
+			    v32_data_diag_loss(&datapump->diag, &loss) &&
+			    loss.windows >= V32_QUALITY_BAD_WINDOWS) {
+				diag_log_loss(datapump, "refused");
+				datapump->loss_refusal_logged = true;
+			} else if (datapump->diag.run.windows == 0) {
+				/* The run ended: the next one is unreported. */
+				datapump->loss_refusal_logged = false;
+				datapump->loss_logged = false;
+			}
+		}
 		if (batch.retrain_requested || quality_retrain) {
-			struct v32_datapump next = *datapump;
+			struct v32_datapump next;
+
+			if (quality_retrain) {
+				diag_log_loss(datapump, "yes");
+				modem_diag_retrain_cause(datapump->dp.modem, "quality");
+			} else {
+				modem_diag_retrain_cause(datapump->dp.modem, "call");
+			}
+			next = *datapump;
 
 			if (prepare_retrain(
 				    &next, quality_retrain ? TRAINING_LOCAL_RETRAIN :
@@ -1762,6 +2297,8 @@ static int process_v32(
 				goto failure;
 		}
 	}
+	datapump->diag_samples += (uint64_t)(unsigned int)count;
+	diag_track_stage(datapump);
 	if (linked)
 		return DPSTAT_CONNECT;
 	if (!training_session_is_online(&datapump->training) ||

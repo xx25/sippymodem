@@ -35,6 +35,11 @@ struct v32_data_batch {
 	/* Nonzero rates identify one qualified online R4 proposal. The call
 	 * owner decides whether the configured rates permit it. */
 	struct v32_rate_offer rate_request;
+	/* Diagnostics: the raw rate word of rate_request, a short preamble
+	 * that opened the control probe, and a probe that ended with no word. */
+	uint16_t rate_request_word;
+	bool control_preamble;
+	bool control_unanswered;
 };
 
 /* Online retrain is a repeated-pair decision pattern in the persistent

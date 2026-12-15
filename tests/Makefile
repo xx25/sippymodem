@@ -493,10 +493,14 @@ V32_FIXED_RECEIVE_OBJECTS := \
 	$(BUILD_DIR)/trellis_receiver.o \
 	$(BUILD_DIR)/b1_path.o \
 	$(BUILD_DIR)/data_path.o \
-	$(BUILD_DIR)/v32_data_quality.o
+	$(BUILD_DIR)/v32_data_quality.o \
+	$(BUILD_DIR)/v32_data_diag.o
 V32_DATA_QUALITY_TEST_BINARY := $(BUILD_DIR)/test_v32_data_quality
 V32_DATA_QUALITY_TEST_OBJECTS := $(BUILD_DIR)/test_v32_data_quality.o \
 	$(BUILD_DIR)/v32_data_quality.o
+V32_DATA_DIAG_TEST_BINARY := $(BUILD_DIR)/test_v32_data_diag
+V32_DATA_DIAG_TEST_OBJECTS := $(BUILD_DIR)/test_v32_data_diag.o $(BUILD_DIR)/v32_data_quality.o \
+	$(BUILD_DIR)/v32_data_diag.o
 DS0_DATAPUMP_OBJECTS := \
 	$(BUILD_DIR)/ds0_codec.o $(BUILD_DIR)/ds0_ppp.o $(BUILD_DIR)/ds0_datapump.o $(BUILD_DIR)/ds0_probe.o
 BUILTIN_DATAPUMP_OBJECTS := \
@@ -3488,6 +3492,7 @@ TEST_BINARIES := $(BUILD_DIR)/test_pcm_tx_recovery $(BUILD_DIR)/test_rtp_transmi
 	$(V32_LINE_STARTUP_TEST_BINARY) \
 	$(V32_DATAPUMP_CONDITIONING_TEST_BINARY) \
 	$(V32_DATA_QUALITY_TEST_BINARY) \
+	$(V32_DATA_DIAG_TEST_BINARY) \
 	$(V32_TRELLIS_TEST_BINARY) \
 	$(V32_CARRIER_TEST_BINARY) \
 	$(V34_FRAMING_TEST_BINARY) \
@@ -4165,6 +4170,12 @@ $(V32_DATA_QUALITY_TEST_BINARY): $(V32_DATA_QUALITY_TEST_OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $^ -lm
 
 $(BUILD_DIR)/v32_data_quality.o: $(DSP_V32_SOURCE_DIR)/data_quality.c | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(V32_DATA_DIAG_TEST_BINARY): $(V32_DATA_DIAG_TEST_OBJECTS)
+	$(CC) $(LDFLAGS) -o $@ $^ -lm
+
+$(BUILD_DIR)/v32_data_diag.o: $(DSP_V32_SOURCE_DIR)/data_diag.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
 $(V32_TRELLIS_TEST_BINARY): $(V32_TRELLIS_TEST_OBJECTS)

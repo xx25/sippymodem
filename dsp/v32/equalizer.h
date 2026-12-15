@@ -81,6 +81,11 @@ struct v32_equalizer {
 	struct v32_equalizer_observation pending_observation;
 	uint64_t epoch;
 	uint64_t lineage;
+	/* Diagnostics only, wrapping: summed error energy of every committed
+	 * decision and the energy of the ideal points it was measured against,
+	 * in one unit for every constellation. Nothing reads them back. */
+	uint64_t diag_error_energy;
+	uint64_t diag_ideal_energy;
 	int32_t carrier_integrator;
 	int32_t carrier_phase_accumulator;
 	int16_t smoothed_carrier_error;

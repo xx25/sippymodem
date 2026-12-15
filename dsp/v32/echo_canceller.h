@@ -65,6 +65,13 @@ struct v32_echo_canceller {
 	 * window. Retain its energy across partial process calls; clear it
 	 * after the last phase, before any reference or delay changes. */
 	double reference_energy;
+	/* Diagnostics only, never read here: running energy of what came in
+	 * and of what was handed on, for the training's echo return loss
+	 * enhancement. Neither is reset; readers difference two snapshots. */
+	double diag_received_energy;
+	double diag_cleaned_energy;
+	/* Samples handed on with the far prediction added back. */
+	uint64_t diag_far_suspended_samples;
 	/* Zero awaits a reference; a push grants three matched samples. */
 	uint8_t pending_samples;
 	bool adapting;

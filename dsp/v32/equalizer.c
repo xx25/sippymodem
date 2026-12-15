@@ -469,6 +469,9 @@ enum v32_equalizer_result v32_equalizer_commit(
 				 phasor.sine), 14) -
 		next.pending_filtered_q);
 	error_energy = wrap_s32_from_u32(sample_pair_power_s16(error_i, error_q));
+	next.diag_error_energy += sample_pair_power_s16(error_i, error_q);
+	next.diag_ideal_energy += (uint32_t)decision->ideal_magnitude *
+		decision->ideal_magnitude;
 	scaled_error = wrap_s16_from_s32(
 		arithmetic_shift_right_u32((uint32_t)error_energy, 11));
 	next_error = smooth_q15_s16(next.decision_error, scaled_error,

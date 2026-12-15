@@ -316,6 +316,8 @@ enum v32_echo_result v32_echo_canceller_process(
 		if (canceller->adapting)
 			memcpy(canceller->coefficients[phase], updated[index],
 			       sizeof(updated[index]));
+		/* Read before the write below: received may be cleaned. */
+		canceller->diag_received_energy += received[index] * received[index];
 		cleaned[index] = error[index];
 		if (!canceller->adapting && canceller->adaptation > 0.0) {
 			struct echo_timing_model model = {
@@ -323,14 +325,17 @@ enum v32_echo_result v32_echo_canceller_process(
 				.retime = retime_far,
 				.owner = canceller,
 			};
-			if (canceller->far_suspended)
+			if (canceller->far_suspended) {
 				cleaned[index] += far[index];
+				++canceller->diag_far_suspended_samples;
+			}
 			/* Exclude the near prediction from far-delay evidence. */
 			echo_timing_observe(&canceller->far_timing, &model,
 				sample_round_s16(error[index] + far[index]),
 				sample_round_s16(error[index]));
 			canceller->far_suspended = model.suspended;
 		}
+		canceller->diag_cleaned_energy += cleaned[index] * cleaned[index];
 		if (--canceller->pending_samples == 0) {
 			canceller->reference_energy = 0.0;
 			if (canceller->pending_far_delay_symbols) {

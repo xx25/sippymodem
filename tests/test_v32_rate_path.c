@@ -420,7 +420,7 @@ static bool detect_online_cleardown(const struct generated_source *online_source
 		struct generated_source source = *online_source;
 		struct v32_data_path data = *online_data;
 		bool cleared = false;
-		unsigned requests = 0;
+		unsigned requests = 0, preambles = 0, unanswered = 0;
 		source.online_control = true;
 		source.control_word = words[test];
 		source.control_symbols = test == 3 || test == 5 ? 64 : 0;
@@ -435,12 +435,15 @@ static bool detect_online_cleardown(const struct generated_source *online_source
 			CHECK(!batch.retrain_requested, "short control preamble requested full retrain");
 			cleared = batch.cleardown_requested;
 			CHECK(!cleared || batch.count == 0, "cleardown exposed payload groups");
+			preambles += batch.control_preamble;
+			unanswered += batch.control_unanswered;
 			if (batch.rate_request.rates) {
 				enum v32_rate_signal_type type;
 				struct v32_rate_offer expected;
 				CHECK(v32_rate_signal_decode(words[test], &type, &expected) ==
 					V32_RATE_SIGNAL_OK && type == V32_RATE_SIGNAL &&
-					v32_rate_offers_match(&batch.rate_request, &expected),
+					v32_rate_offers_match(&batch.rate_request, &expected) &&
+					batch.rate_request_word == words[test],
 					"online R4 proposal differs from the transmitted word");
 				++requests;
 			}
@@ -453,6 +456,11 @@ static bool detect_online_cleardown(const struct generated_source *online_source
 		CHECK(cleared || data.control_remaining == 0, "control probe did not expire");
 		CHECK(requests == (test == 2 || test == 4 ? 1u : 0u),
 		      "online R4 case %u produced %u requests", test, requests);
+		/* Every opened probe ends in exactly one reported outcome. */
+		CHECK(preambles == requests + (cleared ? 1u : 0u) + unanswered &&
+		      (test == 3 || test == 5 || preambles != 0),
+		      "online control case %u: %u preambles, %u requests, %u unanswered",
+		      test, preambles, requests, unanswered);
 	}
 	return true;
 }

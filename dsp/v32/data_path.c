@@ -84,6 +84,7 @@ static bool observe_control(struct v32_data_path *path,
 		    v32_rate_signal_detector_init(&path->control_rate) != V32_RATE_SIGNAL_OK)
 			return false;
 		path->control_remaining = V32_DATA_CONTROL_OBSERVATIONS;
+		batch->control_preamble = true;
 	}
 	if (signal == ONLINE_RETRAIN)
 		path->control_remaining = 0;
@@ -102,7 +103,10 @@ static bool observe_control(struct v32_data_path *path,
 			path->control_remaining = 0;
 		} else if (event == V32_RATE_SIGNAL_DETECTED) {
 			batch->rate_request = offer;
+			batch->rate_request_word = path->control_rate.locked_rate_word;
 			path->control_remaining = 0;
+		} else if (path->control_remaining == 0) {
+			batch->control_unanswered = true;
 		}
 	}
 	return true;

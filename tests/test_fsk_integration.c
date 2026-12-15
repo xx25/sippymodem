@@ -1561,6 +1561,24 @@ static bool exercise_establishment_quality(
 	return true;
 }
 
+/* Drain a modem's diagnostics ring; true if any record contains every one
+ * of the given fragments. V32_DIAG=1 prints the records. */
+static bool diag_ring_has(struct modem *modem, const char *who,
+	const char *first, const char *second)
+{
+	char text[MODEM_DIAG_TEXT];
+	bool found = false;
+
+	while (modem_diag_take(modem, text, sizeof(text))) {
+		if (getenv("V32_DIAG") != NULL)
+			fprintf(stderr, "DIAG %s %s\n", who, text);
+		if (first != NULL && strstr(text, first) != NULL &&
+		    (second == NULL || strstr(text, second) != NULL))
+			found = true;
+	}
+	return found;
+}
+
 static bool exercise_v32_quality_recovery(
 	struct integration_endpoint *caller, struct integration_endpoint *answerer,
 	enum DP_ID id, enum media_codec codec, const struct media_recorder *recorder,
@@ -1588,6 +1606,9 @@ static bool exercise_v32_quality_recovery(
 			      "clean V.32 idle requested recovery");
 			caller->output_count = answerer->output_count = 0;
 		}
+		for (unsigned end = 0; end < ARRAY_LENGTH(ends); ++end)
+			(void)diag_ring_has(ends[end]->modem, end ? "answerer" : "caller",
+				NULL, NULL);
 		CHECK(ends[side]->receive_bench.effect_count == 0 &&
 		      channel_bench_init(&ends[side]->receive_bench, &noise, 1) ==
 			      CHANNEL_BENCH_OK, "quality impairment did not initialize");
@@ -1619,6 +1640,13 @@ static bool exercise_v32_quality_recovery(
 			}
 		}
 		CHECK(recovered, "V.32 side %u did not finish quality retrain", side);
+		/* The impaired side reports the loss that retrained it and the
+		 * SNR before it; both sides report the new training. */
+		CHECK(diag_ring_has(ends[side]->modem, side ? "answerer" : "caller",
+			"v32-loss", "retrain=yes") &&
+		      diag_ring_has(ends[1u - side]->modem, side ? "caller" : "answerer",
+			"v32-train", side ? "caller" : "answerer"),
+		      "V.32 side %u quality retrain left no loss or training record", side);
 		for (unsigned end = 0; end < ARRAY_LENGTH(ends); ++end)
 			CHECK(ends[end]->modem->rx_rate == expected_rate &&
 			      ends[end]->modem->tx_rate == expected_rate,
@@ -3966,6 +3994,125 @@ static bool test_v22bis_mark_transition(void)
 	return true;
 }
 
+enum { REPLAY_ECHO_MAX_TAPS = 256, REPLAY_ECHO_HISTORY = 1u << 15 };
+
+/* A linear echo path measured in the original call: the delay of its first
+ * tap in samples, then the taps. */
+struct replay_echo {
+	double taps[REPLAY_ECHO_MAX_TAPS];
+	unsigned delay, count;
+	int16_t history[REPLAY_ECHO_HISTORY];
+	uint64_t written;
+};
+
+static bool replay_echo_load(const char *path, struct replay_echo *echo)
+{
+	FILE *file = fopen(path, "r");
+	bool ok = file != NULL && fscanf(file, "%u %u", &echo->delay, &echo->count) == 2 &&
+		  echo->count != 0 && echo->count <= REPLAY_ECHO_MAX_TAPS &&
+		  echo->delay >= SIP_FRAME_SAMPLES &&
+		  echo->delay <= REPLAY_ECHO_HISTORY - echo->count;
+
+	for (unsigned k = 0; ok && k < echo->count; ++k)
+		ok = fscanf(file, "%lf", &echo->taps[k]) == 1 && isfinite(echo->taps[k]);
+	if (file != NULL)
+		fclose(file);
+	echo->written = 0;
+	return ok;
+}
+
+/* Sample n of the echo of our own transmit; the path is longer than a
+ * frame, so every sample it needs was transmitted already. */
+static double replay_echo_sample(const struct replay_echo *echo, uint64_t n)
+{
+	double sum = 0.0;
+
+	for (unsigned k = 0; k < echo->count; ++k) {
+		uint64_t back = (uint64_t)echo->delay + k;
+		if (n >= back)
+			sum += echo->taps[k] * echo->history[(n - back) % REPLAY_ECHO_HISTORY];
+	}
+	return sum;
+}
+
+/* Field study, not a suite case: answer a recorded caller (mono s16 8 kHz,
+ * the caller's channel of a PBX recording) the way softmodemd answers with
+ * MODEM_MS=34, and print every diagnostics record with the replay time.
+ * Our own transmit cannot match the original call's, so the original's
+ * echo must be removed from the recording first. V32_ANSWER_REPLAY_ECHO
+ * names the measured echo path ("delay taps" then the taps): the echo of
+ * this replay's own transmit is added back through it, so our echo
+ * canceller faces what it faced live. */
+static bool run_v32_answer_recording_replay(const char *path)
+{
+	const char *echo_path = getenv("V32_ANSWER_REPLAY_ECHO");
+	static struct replay_echo echo;
+	const char *seconds_text = getenv("V32_ANSWER_REPLAY_SECONDS");
+	unsigned long seconds = seconds_text != NULL && seconds_text[0] != '\0' ?
+		strtoul(seconds_text, NULL, 10) : 1800;
+	struct channel_bench_recording recording = { 0 };
+	struct integration_endpoint endpoint;
+	size_t connected_at = SIZE_MAX;
+	bool seen = false;
+	char text[MODEM_DIAG_TEXT];
+
+	if (echo_path != NULL && echo_path[0] == '\0')
+		echo_path = NULL;
+	CHECK(seconds != 0 && seconds <= 6u * 3600u, "V32_ANSWER_REPLAY_SECONDS out of range");
+	CHECK(echo_path == NULL || replay_echo_load(echo_path, &echo),
+	      "V32_ANSWER_REPLAY_ECHO could not be read");
+	CHECK(channel_bench_recording_load(path, (size_t)seconds * MODEM_RATE, &recording) ==
+		      CHANNEL_BENCH_OK, "V.32 answer recording could not be loaded");
+	CHECK(endpoint_init(&endpoint, "V.32 answer recording replay"),
+	      "V.32 answer replay did not initialize");
+	CHECK(configure_recording_replay(&endpoint, (const char *const[]){ "ATZ\r", "ATE0\r" }, 2),
+	      "V.32 answer replay setup was rejected");
+	/* What sippymodem_line_create sets for a MODEM_MS=34 line, except that
+	 * error correction is off: the recorded peer's frames answer the live
+	 * call's LAPM, not ours, so LAPM here could only end the call early. */
+	endpoint.modem->sregs[SREG_DP] = 34;
+	endpoint.modem->sregs[SREG_AUTOMODE] = 1;
+	endpoint.modem->sregs[SREG_EC] = 0;
+	endpoint.modem->sregs[SREG_COMP] = 0;
+	CHECK(modem_report_incoming_call(endpoint.modem) == 0 && endpoint_drain(&endpoint) &&
+	      output_contains(&endpoint, "RING") && modem_answer(endpoint.modem) == 0,
+	      "V.32 answer replay did not start the call");
+	endpoint.output_count = 0;
+	for (size_t offset = 0; offset < recording.count;) {
+		size_t count = recording.count - offset;
+
+		if (count > SIP_FRAME_SAMPLES)
+			count = SIP_FRAME_SAMPLES;
+		memcpy(endpoint.receive, recording.samples + offset, count * sizeof(*endpoint.receive));
+		for (size_t i = 0; echo_path != NULL && i < count; ++i) {
+			double value = endpoint.receive[i] + replay_echo_sample(&echo, offset + i);
+			endpoint.receive[i] = (int16_t)(value > 32767.0 ? 32767 :
+				value < -32768.0 ? -32768 : lround(value));
+		}
+		modem_process(endpoint.modem, endpoint.receive, endpoint.transmit, (int)count);
+		for (size_t i = 0; echo_path != NULL && i < count; ++i)
+			echo.history[(offset + i) % REPLAY_ECHO_HISTORY] = endpoint.transmit[i];
+		offset += count;
+		modem_diag_tick(endpoint.modem);
+		while (modem_diag_take(endpoint.modem, text, sizeof(text)))
+			fprintf(stderr, "DIAG %.2f %s\n", (double)offset / MODEM_RATE, text);
+		if (modem_is_online(endpoint.modem, DP_V32BIS) || modem_is_online(endpoint.modem, DP_V32)) {
+			if (connected_at == SIZE_MAX)
+				connected_at = offset;
+			CHECK(recording_replay_drain_online(&endpoint, NULL, &seen),
+			      "V.32 answer replay could not drain online output");
+		} else {
+			CHECK(recording_replay_drain_online(&endpoint, NULL, &seen),
+			      "V.32 answer replay terminal output overflowed");
+		}
+	}
+	fprintf(stderr, "[       OK ] V.32 answer recording replay (%zu samples, first carrier at %.2f s)\n",
+		recording.count, connected_at == SIZE_MAX ? -1.0 : (double)connected_at / MODEM_RATE);
+	endpoint_destroy(&endpoint);
+	channel_bench_recording_release(&recording);
+	return true;
+}
+
 static bool run_v32_recording_replay(const char *path, const char *expected_text)
 {
 	static const char dial_command[] = "ATDrecording\r";
@@ -6065,6 +6212,9 @@ int main(void)
 {
 	if (getenv("V34_SPLICE_STUDY") != NULL)
 		return run_v34_splice_study() ? 0 : 1;
+	if (getenv("V32_ANSWER_REPLAY_RX_PCM") != NULL &&
+	    getenv("V32_ANSWER_REPLAY_RX_PCM")[0] != '\0')
+		return run_v32_answer_recording_replay(getenv("V32_ANSWER_REPLAY_RX_PCM")) ? 0 : 1;
 	if (getenv("V34_SPLICE_SUITE") != NULL)
 		return run_v34_splice_suite() ? 0 : 1;
 	const char *v32_recording_path =
