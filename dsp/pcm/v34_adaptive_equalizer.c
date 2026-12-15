@@ -98,6 +98,8 @@ bool v34_adaptive_equalizer_is_valid(
 	    equalizer->rotate_quadrature < -V34_CARRIER_Q14_LIMIT ||
 	    equalizer->rotate_quadrature > V34_CARRIER_Q14_LIMIT ||
 	    equalizer->carrier_phase_fraction > UINT16_C(0x1fff) ||
+	    equalizer->carrier_history_next >= V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY ||
+	    equalizer->carrier_history_count > V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY ||
 	    equalizer->inputs_since_observation >
 		    V34_ADAPTIVE_EQUALIZER_INPUTS_PER_OBSERVATION ||
 	    !feedback_mode_is_valid(equalizer->feedback_mode) ||
@@ -462,7 +464,122 @@ static void update_recent_quality(
 	}
 }
 
-static void update_quality(
+static uint64_t moved_average(uint64_t average, uint64_t sample, unsigned shift)
+{
+	return sample >= average ? average + ((sample - average) >> shift) :
+		average - ((average - sample) >> shift);
+}
+
+static void update_error_watch(
+	struct v34_adaptive_equalizer_quality *quality, uint32_t error, bool held)
+{
+	uint64_t sample = (uint64_t)error << 16;
+
+	quality->error_count++;
+	quality->error_total += error;
+
+	quality->fast_error_q16 = quality->error_updates == 0u ? sample :
+		moved_average(quality->fast_error_q16, sample, 4);
+	if (held)
+		return;
+	if (quality->error_updates < V34_ADAPTIVE_EQUALIZER_ERROR_WARMUP) {
+		/* Running mean until the long average has a full window. */
+		uint64_t updates = quality->error_updates;
+		quality->error_updates++;
+		quality->slow_error_q16 = (quality->slow_error_q16 * updates + sample) /
+			quality->error_updates;
+		return;
+	}
+	quality->slow_error_q16 = moved_average(quality->slow_error_q16, sample, 10);
+}
+
+static void update_carrier(
+	struct v34_adaptive_equalizer *equalizer, int32_t error);
+
+void v34_adaptive_equalizer_save_taps(
+	const struct v34_adaptive_equalizer *equalizer,
+	struct v34_adaptive_equalizer_taps *taps)
+{
+	const struct v34_equalizer *line = &equalizer->equalizer;
+
+	memcpy(taps->in_phase_coefficient, line->in_phase_coefficient,
+		sizeof(taps->in_phase_coefficient));
+	memcpy(taps->quadrature_coefficient, line->quadrature_coefficient,
+		sizeof(taps->quadrature_coefficient));
+	memcpy(taps->in_phase_residue, line->in_phase_residue,
+		sizeof(taps->in_phase_residue));
+	memcpy(taps->quadrature_residue, line->quadrature_residue,
+		sizeof(taps->quadrature_residue));
+	taps->tap_count = line->tap_count;
+}
+
+bool v34_adaptive_equalizer_restore_taps(
+	struct v34_adaptive_equalizer *equalizer,
+	const struct v34_adaptive_equalizer_taps *taps)
+{
+	struct v34_equalizer *line = &equalizer->equalizer;
+
+	if (taps->tap_count != line->tap_count)
+		return false;
+	memcpy(line->in_phase_coefficient, taps->in_phase_coefficient,
+		sizeof(taps->in_phase_coefficient));
+	memcpy(line->quadrature_coefficient, taps->quadrature_coefficient,
+		sizeof(taps->quadrature_coefficient));
+	memcpy(line->in_phase_residue, taps->in_phase_residue,
+		sizeof(taps->in_phase_residue));
+	memcpy(line->quadrature_residue, taps->quadrature_residue,
+		sizeof(taps->quadrature_residue));
+	return true;
+}
+
+bool v34_adaptive_equalizer_carrier_snapshot(
+	const struct v34_adaptive_equalizer *equalizer,
+	struct v34_adaptive_equalizer_carrier_state *snapshot)
+{
+	if (equalizer == NULL || snapshot == NULL ||
+	    equalizer->carrier_history_count < V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY)
+		return false;
+	/* The slot about to be overwritten is the oldest. */
+	*snapshot = equalizer->carrier_history[equalizer->carrier_history_next];
+	return true;
+}
+
+bool v34_adaptive_equalizer_restore_carrier(
+	struct v34_adaptive_equalizer *equalizer,
+	const struct v34_adaptive_equalizer_carrier_state *snapshot)
+{
+	if (equalizer == NULL || snapshot == NULL)
+		return false;
+	uint32_t steps = equalizer->carrier_updates - snapshot->update;
+	if (steps > V34_ADAPTIVE_EQUALIZER_CARRIER_REPLAY_LIMIT)
+		return false;
+	equalizer->phase_accumulator = snapshot->phase_accumulator;
+	equalizer->carrier_phase_low = snapshot->carrier_phase_low;
+	equalizer->carrier_phase_fraction = snapshot->carrier_phase_fraction;
+	equalizer->carrier_updates = snapshot->update;
+	/* Each replayed zero-error step records like a real one, so the history
+	 * stays a true account of the loop's states. */
+	for (uint32_t step = 0; step < steps; ++step)
+		update_carrier(equalizer, 0);
+	return true;
+}
+
+void v34_adaptive_equalizer_reset_error_watch(
+	struct v34_adaptive_equalizer *equalizer)
+{
+	if (equalizer == NULL)
+		return;
+	equalizer->quality.fast_error_q16 = 0u;
+	equalizer->quality.slow_error_q16 = 0u;
+	equalizer->carrier_history_next = 0;
+	equalizer->carrier_history_count = 0;
+	equalizer->quality.error_updates = 0u;
+	equalizer->adaptation_held = false;
+	equalizer->error_watch_held = false;
+	equalizer->carrier_held = false;
+}
+
+static uint32_t update_quality(
 	struct v34_adaptive_equalizer_quality *quality,
 	struct v34_analytic_sample demodulated,
 	struct v34_analytic_sample rotated_target)
@@ -482,7 +599,7 @@ static void update_quality(
 	quality->window_position = position;
 	if (position != 0u) {
 		quality->decision_accumulator = metric;
-		return;
+		return error;
 	}
 	quality->decision_metric = published_metric(metric);
 	quality->feedback_metric = published_metric(
@@ -491,6 +608,7 @@ static void update_quality(
 	quality->decision_accumulator = 0;
 	quality->feedback_accumulator = 0;
 	quality->reference_accumulator = 0;
+	return error;
 }
 
 static int32_t phase_error(
@@ -508,6 +626,19 @@ static void update_carrier(
 {
 	int32_t proportional;
 	uint32_t accumulator_word = (uint32_t)equalizer->phase_accumulator;
+
+	equalizer->carrier_history[equalizer->carrier_history_next] =
+		(struct v34_adaptive_equalizer_carrier_state){
+			.phase_accumulator = equalizer->phase_accumulator,
+			.carrier_phase_low = equalizer->carrier_phase_low,
+			.carrier_phase_fraction = equalizer->carrier_phase_fraction,
+			.update = equalizer->carrier_updates++,
+		};
+	equalizer->carrier_history_next = (uint8_t)(
+		(equalizer->carrier_history_next + 1u) %
+		V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY);
+	if (equalizer->carrier_history_count < V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY)
+		equalizer->carrier_history_count++;
 
 	if (equalizer->data_carrier_tracking) {
 		if (error > V34_DATA_CARRIER_ERROR_LIMIT)
@@ -680,7 +811,8 @@ static void apply_decision(
 	if (decision->adaptation != V34_ADAPTIVE_EQUALIZER_SKIP) {
 		if (decision->adaptation !=
 		    V34_ADAPTIVE_EQUALIZER_CENTER_TAPS)
-			update_carrier(equalizer, equalizer->phase_error);
+			update_carrier(equalizer, equalizer->carrier_held ?
+				0 : equalizer->phase_error);
 		error = (struct v34_analytic_sample){
 			.in_phase = shifted_s16(
 				multiply_low_s32(
@@ -697,10 +829,13 @@ static void apply_decision(
 					(int16_t)decision->decoder_power_q15),
 				16),
 		};
-		update_quality(&equalizer->quality, demodulated, rotated_target);
-		if (decision->adaptation == V34_ADAPTIVE_EQUALIZER_FULL ||
-		    decision->adaptation == V34_ADAPTIVE_EQUALIZER_CENTER ||
-		    decision->adaptation == V34_ADAPTIVE_EQUALIZER_CENTER_TAPS) {
+		update_error_watch(&equalizer->quality,
+			update_quality(&equalizer->quality, demodulated, rotated_target),
+			equalizer->error_watch_held);
+		if (!equalizer->adaptation_held &&
+		    (decision->adaptation == V34_ADAPTIVE_EQUALIZER_FULL ||
+		     decision->adaptation == V34_ADAPTIVE_EQUALIZER_CENTER ||
+		     decision->adaptation == V34_ADAPTIVE_EQUALIZER_CENTER_TAPS)) {
 			bool center = decision->adaptation != V34_ADAPTIVE_EQUALIZER_FULL;
 			const struct v34_equalizer *filter = &equalizer->equalizer;
 

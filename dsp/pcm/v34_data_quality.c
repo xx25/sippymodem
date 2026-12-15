@@ -106,7 +106,7 @@ bool v34_data_quality_is_valid(const struct v34_data_quality *quality)
 		return quality->loss_windows != 0;
 	return quality->baseline == 0 && quality->threshold == 0 &&
 	       quality->recovery.bad_windows == 0 && quality->window_position == 0 &&
-	       !quality->timing_frozen;
+	       !quality->timing_frozen && !quality->skip_window;
 }
 
 enum v34_data_quality_result v34_data_quality_init(
@@ -209,6 +209,7 @@ enum v34_data_quality_result v34_data_quality_start(
 	next.recovery.good_windows = 0;
 	next.window_position = measurement->window_position;
 	next.timing_frozen = false;
+	next.skip_window = false;
 	next.active = true;
 	*quality = next;
 	return V34_DATA_QUALITY_OK;
@@ -239,6 +240,36 @@ static enum v34_data_quality_result update_timing_gate(
 	return V34_DATA_QUALITY_OK;
 }
 
+enum v34_data_quality_result v34_data_quality_retrain(
+	struct v34_data_quality *quality)
+{
+	if (!v34_data_quality_is_valid(quality))
+		return V34_DATA_QUALITY_INVALID_ARGUMENT;
+	if (!quality->active)
+		return V34_DATA_QUALITY_INVALID_STATE;
+	struct v34_data_quality next = { .recovery = quality->recovery };
+
+	if (!recovery_take(&next.recovery, V34_DATA_QUALITY_MAX_RETRAINS))
+		return V34_DATA_QUALITY_EXHAUSTED;
+	*quality = next;
+	return V34_DATA_QUALITY_RETRAIN;
+}
+
+enum v34_data_quality_result v34_data_quality_resume(
+	struct v34_data_quality *quality,
+	const struct v34_adaptive_equalizer_quality *measurement)
+{
+	if (quality == NULL || measurement == NULL ||
+	    !v34_adaptive_equalizer_quality_is_valid(measurement))
+		return V34_DATA_QUALITY_INVALID_ARGUMENT;
+	if (!v34_data_quality_is_valid(quality) || !quality->active)
+		return V34_DATA_QUALITY_INVALID_STATE;
+	quality->recovery.bad_windows = 0;
+	quality->window_position = measurement->window_position;
+	quality->skip_window = true;
+	return V34_DATA_QUALITY_OK;
+}
+
 enum v34_data_quality_result v34_data_quality_observe(
 	struct v34_data_quality *quality,
 	const struct v34_adaptive_equalizer_quality *measurement)
@@ -254,7 +285,11 @@ enum v34_data_quality_result v34_data_quality_observe(
 	if (!v34_data_quality_is_valid(quality) || !quality->active)
 		return V34_DATA_QUALITY_INVALID_STATE;
 	next = *quality;
-	if (measurement->window_position < next.window_position) {
+	if (measurement->window_position < next.window_position && next.skip_window) {
+		/* Partly filled while supervision was away: neither evidence of a
+		 * loss nor of health. */
+		next.skip_window = false;
+	} else if (measurement->window_position < next.window_position) {
 		timing_result = update_timing_gate(
 			&next, measurement->decision_metric);
 		bool bad = next.threshold != 0 &&
@@ -271,6 +306,7 @@ enum v34_data_quality_result v34_data_quality_observe(
 		next.threshold = 0;
 		next.window_position = 0;
 		next.timing_frozen = false;
+		next.skip_window = false;
 		next.active = false;
 		*quality = next;
 		return V34_DATA_QUALITY_RETRAIN;

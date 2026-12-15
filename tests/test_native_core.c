@@ -921,6 +921,7 @@ static bool test_diag_ring_and_retrain_initiator(void)
 
 	modem_note_disconnect(modem, false, "test end");
 	CHECK(take_diag_containing(modem, "end local=0 retrains=3", text, sizeof(text)) &&
+		      strstr(text, " splices=0 splice_fails=0 ") != NULL &&
 		      strstr(text, "reason=test end") != NULL,
 	      "the call end summary was not recorded: %s", text);
 	modem_finish_call_report(modem, true, "host end", 3);

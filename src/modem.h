@@ -333,6 +333,8 @@ struct modem_diag {
 	uint64_t retrain_start_sample, retrain_end_sample, retrain_cause_sample;
 	const char *retrain_cause;
 	unsigned tx_bps, rx_bps, retrains;
+	/* Splice guards this call, and those that handed the link to a retrain. */
+	unsigned splices, splice_fails;
 	uint8_t next_new_ns;
 	bool training, linked, ever_linked, rx_seen, in_gap, in_t403, ended;
 };
@@ -619,6 +621,16 @@ static inline void modem_diag_retrain_cause(struct modem *m, const char *cause)
 		return;
 	m->diag.retrain_cause = cause;
 	m->diag.retrain_cause_sample = m->count;
+}
+
+/* Count a data-mode splice guard, and whether it handed the link to a retrain. */
+static inline void modem_diag_splice(struct modem *m, bool retrained)
+{
+	if (m == NULL)
+		return;
+	m->diag.splices++;
+	if (retrained)
+		m->diag.splice_fails++;
 }
 
 /* Milliseconds since the last received frame, or -1 before the first. */

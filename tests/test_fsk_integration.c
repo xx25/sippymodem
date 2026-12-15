@@ -34,6 +34,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <inttypes.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5610,8 +5612,441 @@ static bool run_playout_cases(const char *filter, bool *selected)
 	return true;
 }
 
+/* V.34 data across a network playout splice: a jitter buffer that inserts or
+ * drops one whole 20 ms frame in one direction. The far hybrid returns what
+ * the far end played, so a splice toward the far end moves our echo and the
+ * far receiver's timing; a splice toward us moves the far signal and our echo
+ * together. ECHO_ONLY moves our echo alone, isolating our echo canceller. */
+enum v34_splice_kind {
+	V34_SPLICE_NONE,
+	V34_SPLICE_ECHO_ONLY,
+	V34_SPLICE_FORWARD,
+	V34_SPLICE_REVERSE,
+	V34_SPLICE_BURST,
+	V34_SPLICE_LEVEL,
+	V34_SPLICE_PEER_RETRAIN,
+	/* A carrier phase hit on the far signal: not an echo move at all. */
+	V34_SPLICE_PHASE,
+	/* Noise bursts at +0, +1.0 and +2.6 s, then an echo move at +3.8 s:
+	 * guards that fixed nothing must not delay the one that does. */
+	V34_SPLICE_TRAIN,
+};
+
+enum { V34_SPLICE_RING = 8192 };
+
+struct v34_splice_channel {
+	int16_t ours[V34_SPLICE_RING];
+	int16_t theirs[V34_SPLICE_RING];
+	int16_t echo_source[V34_SPLICE_RING];
+	uint64_t clock;
+	int forward, reverse, echo_extra, hybrid;
+	int echo_gain_q15;
+	int far_gain_q15;
+	/* The far signal through a Hilbert pair, rotated by this angle. */
+	bool rotate;
+	double rotate_cos, rotate_sin;
+	unsigned burst_samples;
+	uint32_t noise;
+};
+
+static int16_t splice_ring(const int16_t *ring, uint64_t clock, int delay)
+{
+	if (delay < 0 || (uint64_t)delay > clock)
+		return 0;
+	return ring[(clock - (uint64_t)delay) % V34_SPLICE_RING];
+}
+
+enum { V34_SPLICE_HILBERT_HALF = 31 };
+
+/* The far signal as received: rotating it needs its quadrature, from a
+ * 63-tap Hamming-windowed Hilbert filter centred on the in-phase sample. */
+static double splice_far_sample(const struct v34_splice_channel *ch, uint64_t n)
+{
+	if (!ch->rotate)
+		return splice_ring(ch->theirs, n, ch->reverse);
+	double quadrature = 0;
+	for (int k = -V34_SPLICE_HILBERT_HALF; k <= V34_SPLICE_HILBERT_HALF; k += 2) {
+		double window = 0.54 + 0.46 * cos(3.14159265358979323846 * k /
+			(V34_SPLICE_HILBERT_HALF + 1));
+		quadrature += 2.0 / (3.14159265358979323846 * k) * window *
+			splice_ring(ch->theirs, n, ch->reverse + V34_SPLICE_HILBERT_HALF + k);
+	}
+	double in_phase = splice_ring(ch->theirs, n, ch->reverse + V34_SPLICE_HILBERT_HALF);
+	return ch->rotate_cos * in_phase - ch->rotate_sin * quadrature;
+}
+
+static bool splice_deliver(struct v34_splice_channel *ch,
+	struct integration_endpoint *caller, struct integration_endpoint *answerer,
+	enum media_codec codec)
+{
+	enum g711_law law;
+	if (!codec_law(codec, &law))
+		return false;
+	for (unsigned i = 0; i < SIP_FRAME_SAMPLES; ++i) {
+		uint64_t n = ch->clock++;
+		ch->ours[n % V34_SPLICE_RING] = decode_codeword(law, answerer->transmit_codewords[i]);
+		ch->theirs[n % V34_SPLICE_RING] = decode_codeword(law, caller->transmit_codewords[i]);
+		int16_t far_rx = splice_ring(ch->ours, n, ch->forward);
+		ch->echo_source[n % V34_SPLICE_RING] =
+			splice_ring(ch->ours, n, ch->forward + ch->echo_extra);
+		int32_t ours_rx = (int32_t)lrint(splice_far_sample(ch, n)) * ch->far_gain_q15 / 32768 +
+			(int32_t)splice_ring(ch->echo_source, n, ch->reverse + ch->hybrid) *
+			ch->echo_gain_q15 / 32768;
+		if (ch->burst_samples) {
+			ch->burst_samples--;
+			ch->noise = ch->noise * 1664525u + 1013904223u;
+			ours_rx += (int32_t)(ch->noise >> 20) - 2048;
+		}
+		if (ours_rx > INT16_MAX) ours_rx = INT16_MAX;
+		if (ours_rx < INT16_MIN) ours_rx = INT16_MIN;
+		caller->receive_codewords[i] = encode_codeword(law, far_rx);
+		answerer->receive_codewords[i] = encode_codeword(law, (int16_t)ours_rx);
+	}
+	return media_decode(codec, caller->receive_codewords, SIP_FRAME_SAMPLES,
+			    caller->receive, SIP_FRAME_SAMPLES, NULL) == MEDIA_OK &&
+	       media_decode(codec, answerer->receive_codewords, SIP_FRAME_SAMPLES,
+			    answerer->receive, SIP_FRAME_SAMPLES, NULL) == MEDIA_OK;
+}
+
+static bool splice_command(struct integration_endpoint *endpoint, const char *command)
+{
+	int length = (int)strlen(command);
+	bool ok = modem_write(endpoint->modem, command, length) == length &&
+		endpoint_drain(endpoint) && output_contains(endpoint, "OK");
+	endpoint->output_count = 0;
+	return ok;
+}
+
+static void splice_print_diag(struct modem *modem, const char *who)
+{
+	char text[MODEM_DIAG_TEXT];
+	modem_diag_tick(modem);
+	while (modem_diag_take(modem, text, sizeof(text)))
+		if (getenv("V34_SPLICE_DIAG") != NULL)
+			fprintf(stderr, "DIAG %s %s\n", who, text);
+}
+
+struct v34_splice_result {
+	/* The longest stall after the step: data to us, data to the far end. */
+	unsigned outage_ms, outage_far_ms;
+	unsigned retrains_us, retrains_far, splices, splice_fails;
+	/* Bytes that arrived out of their stream, per direction (to us, to far). */
+	unsigned long corrupt_us, corrupt_far;
+	uint64_t arrived_us, arrived_far;
+	/* Each direction found its stream's start. */
+	bool locked_us, locked_far;
+	bool online;
+};
+
+/* Byte k of direction d's numbered test stream. */
+static uint8_t splice_stream_byte(uint64_t k, unsigned direction)
+{
+	uint32_t x = (uint32_t)k * 2654435761u ^ (uint32_t)(k >> 32) ^
+		(direction ? 0x5bd1e995u : 0u);
+	x ^= x >> 15;
+	x *= 0x2c1b3c6du;
+	x ^= x >> 12;
+	return (uint8_t)x;
+}
+
+/* One call through the splice channel: connect, run 10 s, apply the step,
+ * run tail_seconds more. echo_db is the far hybrid's echo level. */
+static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms,
+	double echo_db, unsigned tail_seconds, struct v34_splice_result *out,
+	struct integration_endpoint *caller_endpoint,
+	struct integration_endpoint *answerer_endpoint)
+{
+	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train" };
+	const enum media_codec codec = MEDIA_CODEC_PCMA;
+#define caller (*caller_endpoint)
+#define answerer (*answerer_endpoint)
+	static struct v34_splice_channel ch;
+	memset(&ch, 0, sizeof(ch));
+	ch.forward = 480;
+	ch.reverse = 480;
+	ch.hybrid = 104;
+	ch.echo_gain_q15 = (int)(pow(10.0, echo_db / 20.0) * 32768.0 + 0.5);
+	ch.far_gain_q15 = 32768;
+	if (kind == V34_SPLICE_PHASE) {
+		/* Same path delay before and after the hit: the filter adds its
+		 * half-length, the channel gives it back. */
+		ch.rotate = true;
+		ch.rotate_cos = 1.0;
+		ch.reverse -= V34_SPLICE_HILBERT_HALF;
+	}
+	CHECK(endpoint_init(&caller, "splice caller") && endpoint_init(&answerer, "splice answerer") &&
+	      endpoint_prepare_media(&caller, codec) && endpoint_prepare_media(&answerer, codec),
+	      "splice endpoints did not initialize");
+	CHECK(splice_command(&caller, "AT\\N4\r") && splice_command(&answerer, "AT\\N4\r") &&
+	      splice_command(&caller, "AT+DS=0,0\r") && splice_command(&answerer, "AT+DS=0,0\r") &&
+	      splice_command(&caller, ms) && splice_command(&answerer, ms) &&
+	      splice_command(&answerer, "ATS0=1\r") &&
+	      modem_set_sreg(answerer.modem, SREG_ANS_DELAY, 0) == 0,
+	      "splice endpoints rejected setup");
+	CHECK(modem_write(caller.modem, "ATDpeer\r", 8) == 8 &&
+	      modem_report_outgoing_call_connected(caller.modem) == 0 &&
+	      modem_report_incoming_call(answerer.modem) == 0,
+	      "splice call did not start");
+	enum { FPS = MODEM_RATE / SIP_FRAME_SAMPLES };
+	unsigned connected = 0, step_frame = 0, total = 0;
+	unsigned long got_us[64] = { 0 }, got_far[64] = { 0 };
+	/* The longest stall after the step, per direction (to us, to far). */
+	unsigned zero_run[2] = { 0 }, longest_zero[2] = { 0 };
+	uint64_t sent[2] = { 0 }, arrived[2] = { 0 };
+	unsigned long corrupt[2] = { 0 };
+	bool locked[2] = { false, false };
+	for (unsigned frame = 0; frame < 90u * FPS; ++frame) {
+		CHECK(process_transmit_frame(&caller, codec, NULL) &&
+		      process_transmit_frame(&answerer, codec, NULL) &&
+		      splice_deliver(&ch, &caller, &answerer, codec),
+		      "splice media failed");
+		CHECK(endpoint_drain(&caller) && endpoint_drain(&answerer), "splice drain failed");
+		splice_print_diag(answerer.modem, "us");
+		splice_print_diag(caller.modem, "far");
+		if (!connected) {
+			caller.output_count = answerer.output_count = 0;
+			if (modem_is_online(caller.modem, DP_V34) && modem_is_online(answerer.modem, DP_V34)) {
+				connected = frame;
+				step_frame = frame + 10u * FPS;
+				total = step_frame + tail_seconds * FPS;
+				fprintf(stderr, "[ SPLICE ] %s %+d connected at %.1f s rates %d/%d\n",
+					names[kind], step, frame / (double)FPS,
+					answerer.modem->tx_rate, answerer.modem->rx_rate);
+			}
+			continue;
+		}
+		/* Each direction carries its own numbered stream: what arrives must
+		 * be exactly what was accepted, in order. */
+		for (unsigned direction = 0; direction < 2; ++direction) {
+			struct integration_endpoint *from = direction ? &answerer : &caller;
+			struct integration_endpoint *to = direction ? &caller : &answerer;
+			uint8_t chunk[40];
+			for (unsigned i = 0; i < sizeof(chunk); ++i)
+				chunk[i] = splice_stream_byte(sent[direction] + i, direction);
+			int accepted = modem_data_write(from->modem, chunk, sizeof(chunk));
+			if (accepted > 0)
+				sent[direction] += (uint64_t)accepted;
+			for (size_t i = 0; i < to->output_count; ++i) {
+				uint8_t byte = to->output[i];
+				/* The connect report precedes the data: lock onto the
+				 * stream's first eight bytes, then count every byte. */
+				if (arrived[direction] < 8u && !locked[direction]) {
+					if (byte == splice_stream_byte(arrived[direction], direction))
+						arrived[direction]++;
+					else
+						arrived[direction] = byte == splice_stream_byte(0, direction);
+					locked[direction] = arrived[direction] == 8u;
+					continue;
+				}
+				if (byte != splice_stream_byte(arrived[direction]++, direction))
+					corrupt[direction]++;
+			}
+		}
+		if (frame >= step_frame) {
+			size_t got[2] = { answerer.output_count, caller.output_count };
+			for (unsigned direction = 0; direction < 2; ++direction) {
+				if (got[direction] != 0) {
+					zero_run[direction] = 0;
+				} else if (++zero_run[direction] > longest_zero[direction]) {
+					longest_zero[direction] = zero_run[direction];
+				}
+			}
+		}
+		unsigned second = (frame - connected) / FPS;
+		if (second < 64) {
+			got_us[second] += answerer.output_count;
+			got_far[second] += caller.output_count;
+		}
+		caller.output_count = answerer.output_count = 0;
+		if (kind == V34_SPLICE_TRAIN && frame > step_frame) {
+			unsigned after = frame - step_frame;
+			if (after == FPS || after == FPS * 13u / 5u)
+				ch.burst_samples = 160;
+			else if (after == FPS * 19u / 5u)
+				ch.echo_extra += step;
+		}
+		if (frame == step_frame) {
+			fprintf(stderr, "[ SPLICE ] step at +%u s\n", (frame - connected) / FPS);
+			switch (kind) {
+			case V34_SPLICE_ECHO_ONLY: ch.echo_extra += step; break;
+			case V34_SPLICE_FORWARD: ch.forward += step; break;
+			case V34_SPLICE_REVERSE: ch.reverse += step; break;
+			case V34_SPLICE_BURST:
+			case V34_SPLICE_TRAIN: ch.burst_samples = 160; break;
+			case V34_SPLICE_LEVEL: ch.far_gain_q15 = 16423; break;
+			case V34_SPLICE_PHASE:
+				/* step is the hit in degrees. */
+				ch.rotate_cos = cos(step * 3.14159265358979323846 / 180.0);
+				ch.rotate_sin = sin(step * 3.14159265358979323846 / 180.0);
+				break;
+			case V34_SPLICE_PEER_RETRAIN:
+				CHECK(caller.modem->dp->op->retrain(caller.modem->dp) == 0,
+				      "the far datapump refused a retrain");
+				break;
+			default: break;
+			}
+		}
+		if (frame >= total)
+			break;
+	}
+	CHECK(connected, "splice call never connected");
+	fprintf(stderr, "[ SPLICE ] %s %+d bytes/s us<-far:", names[kind], step);
+	unsigned seconds = (total - connected) / FPS + 1u;
+	if (seconds > ARRAY_LENGTH(got_us))
+		seconds = ARRAY_LENGTH(got_us);
+	for (unsigned i = 0; i < seconds; ++i)
+		fprintf(stderr, " %lu", got_us[i]);
+	fprintf(stderr, "\n[ SPLICE ] %s %+d bytes/s far<-us:", names[kind], step);
+	for (unsigned i = 0; i < seconds; ++i)
+		fprintf(stderr, " %lu", got_far[i]);
+	*out = (struct v34_splice_result){
+		.outage_ms = longest_zero[0] * 20u,
+		.outage_far_ms = longest_zero[1] * 20u,
+		.retrains_us = answerer.modem->diag.retrains,
+		.retrains_far = caller.modem->diag.retrains,
+		.splices = answerer.modem->diag.splices,
+		.splice_fails = answerer.modem->diag.splice_fails,
+		.corrupt_us = corrupt[0],
+		.corrupt_far = corrupt[1],
+		.arrived_us = arrived[0],
+		.arrived_far = arrived[1],
+		.locked_us = locked[0],
+		.locked_far = locked[1],
+		.online = modem_is_online(answerer.modem, DP_V34) &&
+			modem_is_online(caller.modem, DP_V34),
+	};
+	fprintf(stderr, "\n[ SPLICE ] %s %+d echo %.1f dB outage_ms=%u/%u retrains us=%u far=%u "
+		"splices=%u fails=%u online=%d arrived %" PRIu64 "/%" PRIu64 " corrupt %lu/%lu\n",
+		names[kind], step, echo_db, out->outage_ms, out->outage_far_ms,
+		out->retrains_us, out->retrains_far,
+		out->splices, out->splice_fails, out->online, out->arrived_us, out->arrived_far,
+		out->corrupt_us, out->corrupt_far);
+	return true;
+#undef caller
+#undef answerer
+}
+
+/* The endpoints are freed however the call ends. */
+static bool run_v34_splice_case(enum v34_splice_kind kind, int step, const char *ms,
+	double echo_db, unsigned tail_seconds, struct v34_splice_result *out)
+{
+	static struct integration_endpoint caller, answerer;
+	memset(&caller, 0, sizeof(caller));
+	memset(&answerer, 0, sizeof(answerer));
+	bool ok = splice_case_call(kind, step, ms, echo_db, tail_seconds, out,
+		&caller, &answerer);
+	if (caller.modem != NULL)
+		endpoint_destroy(&caller);
+	if (answerer.modem != NULL)
+		endpoint_destroy(&answerer);
+	return ok;
+}
+
+static bool run_v34_splice_study(void)
+{
+	const char *kinds = getenv("V34_SPLICE_STUDY");
+	const char *ms = getenv("V34_SPLICE_MS");
+	char command[64];
+	snprintf(command, sizeof(command), "%s\r", ms != NULL ? ms : "AT+MS=34,0,2400,33600");
+	/* Default -16.5 dB, as measured on the MGTS trunk. */
+	const char *db = getenv("V34_SPLICE_ECHO_DB");
+	double echo_db = db != NULL ? atof(db) : -16.5;
+	int steps[16] = { 160, -160 };
+	unsigned step_count = 2;
+	const char *list = getenv("V34_SPLICE_STEPS");
+	if (list != NULL && list[0] != '\0') {
+		step_count = 0;
+		for (char *end; *list != '\0' && step_count < ARRAY_LENGTH(steps); list = end) {
+			steps[step_count++] = (int)strtol(list, &end, 10);
+			if (*end == ',')
+				end++;
+			else if (*end != '\0')
+				break;
+		}
+	}
+	unsigned ran = 0;
+	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_TRAIN; ++kind) {
+		if (kinds[0] != '\0' && !strchr(kinds, '0' + kind))
+			continue;
+		ran++;
+		for (unsigned i = 0; i < step_count; ++i) {
+			if ((kind == V34_SPLICE_NONE ||
+			     (kind >= V34_SPLICE_BURST && kind != V34_SPLICE_PHASE &&
+			      kind != V34_SPLICE_TRAIN)) && i)
+				continue;
+			struct v34_splice_result result;
+			if (!run_v34_splice_case((enum v34_splice_kind)kind, steps[i], command,
+					echo_db, 30u, &result))
+				return false;
+		}
+	}
+	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-8)", kinds);
+	return true;
+}
+
+/* A frame inserted or dropped in the peer's playout moves our echo 10-40 ms.
+ * The receiver must re-find it in place: no retrain on either side and no
+ * corrupt byte. The stall is the guard (under 0.7 s) plus, when the peer's
+ * LAPM window filled meanwhile, its T401 (3 s). A clean line never triggers. */
+static bool run_v34_splice_suite(void)
+{
+	/* Our receiver's recovery from its own echo moving, and from small
+	 * carrier phase hits the guard must hand back rather than retrain on. A
+	 * splice that moves the far receiver's timing, or our own receive
+	 * timeline, still retrains: no case here covers it. */
+	static const struct {
+		enum v34_splice_kind kind;
+		int step;
+		double echo_db;
+		/* Guards expected; a train fires one per burst as well, so at least. */
+		unsigned splices;
+		bool at_least;
+	} cases[] = {
+		{ V34_SPLICE_NONE, 0, -16.5, 0, false },
+		{ V34_SPLICE_ECHO_ONLY, -160, -16.5, 1, false },
+		{ V34_SPLICE_ECHO_ONLY, 80, -24.0, 1, false },
+		{ V34_SPLICE_PHASE, 10, -16.5, 1, false },
+		/* Ranked within noise: the free trial first, then every moved
+		 * delay, and none near: handed back with no retrain. */
+		{ V34_SPLICE_PHASE, 5, -24.0, 1, false },
+		/* Every moved delay fails, the free trial settles. */
+		{ V34_SPLICE_PHASE, 5, -28.0, 1, false },
+		/* An echo move 1.2 s after the last of three fruitless guards is
+		 * still caught: three bursts and the move, four guards. */
+		{ V34_SPLICE_TRAIN, 160, -16.5, 4, true },
+	};
+	for (unsigned i = 0; i < ARRAY_LENGTH(cases); ++i) {
+		struct v34_splice_result result;
+		/* Long enough after the train's +3.8 s move for a missed one to
+		 * have retrained: unguarded, that starts near +5.9 s. */
+		unsigned tail = cases[i].kind == V34_SPLICE_TRAIN ? 9u : 5u;
+		if (!run_v34_splice_case(cases[i].kind, cases[i].step, "AT+MS=34,0,2400,33600\r",
+				cases[i].echo_db, tail, &result))
+			return false;
+		CHECK(result.online && result.retrains_us == 0 && result.retrains_far == 0 &&
+		      (cases[i].at_least ? result.splices >= cases[i].splices :
+					   result.splices == cases[i].splices) &&
+		      result.splice_fails == 0 &&
+		      result.outage_ms <= 4000u && result.outage_far_ms <= 4000u &&
+		      result.corrupt_us == 0 && result.corrupt_far == 0 &&
+		      result.locked_us && result.locked_far &&
+		      result.arrived_us > 0 && result.arrived_far > 0,
+		      "splice case %u: online=%d retrains %u/%u splices=%u fails=%u outage %u/%u ms "
+		      "corrupt %lu/%lu",
+		      i, result.online, result.retrains_us, result.retrains_far, result.splices,
+		      result.splice_fails, result.outage_ms, result.outage_far_ms,
+		      result.corrupt_us, result.corrupt_far);
+	}
+	fprintf(stderr, "[       OK ] V.34 data mode re-finds an echo moved by a playout splice\n");
+	return true;
+}
+
 int main(void)
 {
+	if (getenv("V34_SPLICE_STUDY") != NULL)
+		return run_v34_splice_study() ? 0 : 1;
+	if (getenv("V34_SPLICE_SUITE") != NULL)
+		return run_v34_splice_suite() ? 0 : 1;
 	const char *v32_recording_path =
 		getenv("V32_REPLAY_RX_PCM");
 	const char *v32_recording_expected_text =

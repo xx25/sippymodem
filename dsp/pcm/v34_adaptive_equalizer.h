@@ -199,6 +199,17 @@ struct v34_adaptive_equalizer_quality {
 	int16_t recent_decision_metric;
 	int16_t decision_metric;
 	int16_t feedback_metric;
+	/* Splice watch: decision-error averages over about 16 and 1024 adapting
+	 * decisions. The slow baseline stands still while adaptation is held, so
+	 * a disturbance cannot become its own reference. Q16: a truncated
+	 * integer average has a dead band of 1023 counts at the slow rate. */
+	uint64_t fast_error_q16;
+	uint64_t slow_error_q16;
+	uint16_t error_updates;
+	/* Every scored decision and the sum of their errors, both wrapping: lets
+	 * a caller see that decisions arrived and average them. */
+	uint32_t error_count;
+	uint64_t error_total;
 };
 
 /* Validate a published quality snapshot without interpreting its accumulators.
@@ -229,6 +240,31 @@ struct v34_adaptive_equalizer_retained {
 	bool pending;
 };
 
+enum {
+	/* Decisions of carrier history: covers the splice watch's detection lag. */
+	V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY = 64,
+	/* The most updates a carrier snapshot may be replayed across. */
+	V34_ADAPTIVE_EQUALIZER_CARRIER_REPLAY_LIMIT = 8192,
+};
+
+/* The adaptive part of the equalizer, kept aside while a disturbance is
+ * judged so it can be put back if adapting through it proves wrong. */
+struct v34_adaptive_equalizer_taps {
+	int16_t in_phase_coefficient[V34_EQUALIZER_MAX_TAPS];
+	int16_t quadrature_coefficient[V34_EQUALIZER_MAX_TAPS];
+	uint16_t in_phase_residue[V34_EQUALIZER_MAX_TAPS];
+	uint16_t quadrature_residue[V34_EQUALIZER_MAX_TAPS];
+	uint16_t tap_count;
+};
+
+struct v34_adaptive_equalizer_carrier_state {
+	int32_t phase_accumulator;
+	uint16_t carrier_phase_low;
+	uint16_t carrier_phase_fraction;
+	/* carrier_updates when this state was current. */
+	uint32_t update;
+};
+
 /* Own the fixed V.34 fractionally spaced equalizer and the decision feedback
  * that must remain continuous across Phase 3, Phase 4, B1, and data. Resolve
  * each observation before accepting more input, either by committing or
@@ -255,10 +291,65 @@ struct v34_adaptive_equalizer {
 	bool data_carrier_tracking;
 	bool decision_pending;
 	bool initialized;
+	/* Hold the tap update while decisions and quality measurement go on. */
+	bool adaptation_held;
+	/* Stand the error watch's long average still: what arrives now is not
+	 * the line's normal error. */
+	bool error_watch_held;
+	/* Coast the carrier loop at its integrator frequency: every update
+	 * takes a zero phase error. */
+	bool carrier_held;
+	/* The carrier state before each of the last
+	 * V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY carrier updates, numbered by
+	 * carrier_updates, so a hold can start from before the disturbance
+	 * that called it rather than from a phase that disturbance moved. */
+	struct v34_adaptive_equalizer_carrier_state carrier_history[
+		V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY];
+	uint32_t carrier_updates;
+	uint8_t carrier_history_next;
+	uint8_t carrier_history_count;
 };
 
 enum v34_adaptive_equalizer_result v34_adaptive_equalizer_init(
 	struct v34_adaptive_equalizer *equalizer);
+
+enum {
+	V34_ADAPTIVE_EQUALIZER_ERROR_WARMUP = 1024,
+};
+
+/* Restart the splice watch's averages and release any hold. */
+void v34_adaptive_equalizer_reset_error_watch(
+	struct v34_adaptive_equalizer *equalizer);
+
+void v34_adaptive_equalizer_save_taps(
+	const struct v34_adaptive_equalizer *equalizer,
+	struct v34_adaptive_equalizer_taps *taps);
+/* False when the span changed since the save. */
+bool v34_adaptive_equalizer_restore_taps(
+	struct v34_adaptive_equalizer *equalizer,
+	const struct v34_adaptive_equalizer_taps *taps);
+
+/* The carrier state the full history ago, from before any disturbance the
+ * splice watch can have reacted to. False until the history is full. */
+bool v34_adaptive_equalizer_carrier_snapshot(
+	const struct v34_adaptive_equalizer *equalizer,
+	struct v34_adaptive_equalizer_carrier_state *snapshot);
+
+/* Return the carrier loop to a snapshot and coast it forward at that state's
+ * frequency across every update made since, so it stands where it would had
+ * it been held from the snapshot on. False when that is too far back. */
+bool v34_adaptive_equalizer_restore_carrier(
+	struct v34_adaptive_equalizer *equalizer,
+	const struct v34_adaptive_equalizer_carrier_state *snapshot);
+
+/* The watch is ready once its baseline covers a full warm-up. */
+static inline bool v34_adaptive_equalizer_error_watch_ready(
+	const struct v34_adaptive_equalizer *equalizer)
+{
+	return equalizer->quality.error_updates >= V34_ADAPTIVE_EQUALIZER_ERROR_WARMUP &&
+	       equalizer->quality.slow_error_q16 != 0u;
+}
+
 bool v34_adaptive_equalizer_is_valid(
 	const struct v34_adaptive_equalizer *equalizer);
 

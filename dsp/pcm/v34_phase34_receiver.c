@@ -800,6 +800,7 @@ enum v34_phase34_receiver_result v34_phase34_receiver_start_data(
 		    &next.line.equalizer, V34_ADAPTIVE_EQUALIZER_FEEDBACK_NONE) !=
 	    V34_ADAPTIVE_EQUALIZER_OK)
 		return V34_PHASE34_RECEIVER_INVALID_STATE;
+	v34_adaptive_equalizer_reset_error_watch(&next.line.equalizer);
 	next.semantic =
 		(union v34_phase34_receiver_semantic_state){ .data = data };
 	if (v34_phase3_s_hunt_init(&next.rate_renegotiation) !=

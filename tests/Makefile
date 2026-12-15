@@ -3742,7 +3742,7 @@ PCM_CALL_RUNS := $(addprefix run-pcm-call-,0 1 2 3)
 V34_MATRIX_SYMBOL_RATES := 2400 2743 2800 3000 3200 3429
 V34_MATRIX_RUNS := \
 	$(addprefix run-integration-v34-,$(V34_MATRIX_SYMBOL_RATES))
-INTEGRATION_RUNS := run-integration-core $(V34_MATRIX_RUNS)
+INTEGRATION_RUNS := run-integration-core run-integration-splice $(V34_MATRIX_RUNS)
 TEST_RUNS := \
 	$(V90_DATAPUMP_RUN) \
 	$(PCM_CALL_RUNS) \
@@ -3781,6 +3781,9 @@ $(PCM_CALL_RUNS): run-pcm-call-%: $(PCM_CALL_TEST_BINARY)
 run-integration-core: $(FSK_INTEGRATION_TEST_BINARY)
 	MODEM_INTEGRATION_FILTER= V34_MATRIX_FILTER= \
 		MODEM_INTEGRATION_SKIP_V34_MATRIX=1 $(TEST_RUNNER) ./$<
+
+run-integration-splice: $(FSK_INTEGRATION_TEST_BINARY)
+	V34_SPLICE_SUITE=1 $(TEST_RUNNER) ./$<
 
 $(V34_MATRIX_RUNS): run-integration-v34-%: \
 	$(FSK_INTEGRATION_TEST_BINARY)

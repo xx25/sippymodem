@@ -283,8 +283,14 @@ static bool test_carrier_coast(void)
 				       equalizer.carrier_phase_low) == expected &&
 				      v34_adaptive_equalizer_is_valid(&equalizer),
 				      "carrier coast lost frequency or phase wrap");
-				/* Only carrier phase may differ from a targetless discard:
-				 * frequency, FIR, feedback and quality must not learn. */
+				/* Only carrier phase, and the history that records it, may
+				 * differ from a targetless discard: frequency, FIR, feedback
+				 * and quality must not learn. */
+				memcpy(discarded.carrier_history, equalizer.carrier_history,
+				       sizeof(discarded.carrier_history));
+				discarded.carrier_updates = equalizer.carrier_updates;
+				discarded.carrier_history_next = equalizer.carrier_history_next;
+				discarded.carrier_history_count = equalizer.carrier_history_count;
 				discarded.carrier_phase_low = equalizer.carrier_phase_low;
 				discarded.carrier_phase_fraction = equalizer.carrier_phase_fraction;
 				discarded.rotate_in_phase = equalizer.rotate_in_phase;
@@ -2068,12 +2074,134 @@ static bool test_data_quality_transactionality(void)
 	return true;
 }
 
+/* One zero-error carrier update through the public coast. */
+static bool coast_once(struct v34_adaptive_equalizer *equalizer)
+{
+	struct v34_adaptive_equalizer_observation observation;
+
+	return push_zero_symbol(equalizer) &&
+	       v34_adaptive_equalizer_observe(equalizer, &observation) ==
+		       V34_ADAPTIVE_EQUALIZER_OK &&
+	       v34_adaptive_equalizer_coast(equalizer, &observation) ==
+		       V34_ADAPTIVE_EQUALIZER_OK;
+}
+
+/* The splice guard's restore points: a carrier snapshot replayed forward
+ * lands where coasting from it would have, and taps come back exactly. */
+static bool test_splice_restore_points(void)
+{
+	struct v34_adaptive_equalizer equalizer, coasted;
+	struct v34_adaptive_equalizer_carrier_state snapshot;
+	struct v34_adaptive_equalizer_taps taps;
+
+	CHECK(v34_adaptive_equalizer_init(&equalizer) == V34_ADAPTIVE_EQUALIZER_OK,
+	      "restore fixture did not initialize");
+	equalizer.phase_accumulator = 65537 * 32;
+	for (unsigned update = 0; update + 1u < V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY; ++update)
+		CHECK(coast_once(&equalizer), "restore fixture coast failed");
+	CHECK(!v34_adaptive_equalizer_carrier_snapshot(&equalizer, &snapshot),
+	      "carrier snapshot offered before the history filled");
+	CHECK(coast_once(&equalizer) &&
+	      v34_adaptive_equalizer_carrier_snapshot(&equalizer, &snapshot) &&
+	      snapshot.update + V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY ==
+		      equalizer.carrier_updates,
+	      "carrier snapshot is not the oldest recorded state");
+	for (unsigned update = 0; update < 100u; ++update)
+		CHECK(coast_once(&equalizer), "restore fixture coast failed");
+	coasted = equalizer;
+	/* Disturb the carrier as decisions against a moved echo would. */
+	equalizer.phase_accumulator = -12345;
+	equalizer.carrier_phase_low = 0x1234;
+	equalizer.carrier_phase_fraction = 0x0567;
+	CHECK(v34_adaptive_equalizer_restore_carrier(&equalizer, &snapshot) &&
+	      equalizer.phase_accumulator == coasted.phase_accumulator &&
+	      equalizer.carrier_phase_low == coasted.carrier_phase_low &&
+	      equalizer.carrier_phase_fraction == coasted.carrier_phase_fraction &&
+	      equalizer.rotate_in_phase == coasted.rotate_in_phase &&
+	      equalizer.rotate_quadrature == coasted.rotate_quadrature &&
+	      equalizer.carrier_updates == coasted.carrier_updates &&
+	      v34_adaptive_equalizer_is_valid(&equalizer),
+	      "carrier restore did not land where coasting would have");
+	snapshot.update = equalizer.carrier_updates -
+		V34_ADAPTIVE_EQUALIZER_CARRIER_REPLAY_LIMIT - 1u;
+	coasted = equalizer;
+	CHECK(!v34_adaptive_equalizer_restore_carrier(&equalizer, &snapshot) &&
+	      memcmp(&equalizer, &coasted, sizeof(equalizer)) == 0,
+	      "carrier restore replayed past its limit or changed the owner");
+
+	v34_adaptive_equalizer_save_taps(&equalizer, &taps);
+	coasted = equalizer;
+	equalizer.equalizer.in_phase_coefficient[3] ^= 0x55;
+	equalizer.equalizer.quadrature_residue[5] ^= 0x7;
+	CHECK(v34_adaptive_equalizer_restore_taps(&equalizer, &taps) &&
+	      memcmp(&equalizer, &coasted, sizeof(equalizer)) == 0,
+	      "tap restore did not return the saved taps");
+	taps.tap_count++;
+	equalizer.equalizer.in_phase_coefficient[3] ^= 0x55;
+	CHECK(!v34_adaptive_equalizer_restore_taps(&equalizer, &taps) &&
+	      equalizer.equalizer.in_phase_coefficient[3] !=
+		      coasted.equalizer.in_phase_coefficient[3],
+	      "tap restore accepted taps from another span");
+	equalizer.carrier_history_next = V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY;
+	CHECK(!v34_adaptive_equalizer_is_valid(&equalizer),
+	      "an out-of-range carrier history cursor passed validation");
+	return true;
+}
+
+/* The splice guard's supervisor hooks: resume restarts the bad-window run
+ * and does not judge the window in progress; retrain charges the allowance. */
+static bool test_splice_quality_hooks(void)
+{
+	struct v34_adaptive_equalizer_quality measurement = { .decision_metric = 40 };
+	struct v34_data_quality quality = { .recovery.attempts = 0 };
+
+	CHECK(v34_data_quality_start(&quality, V34_SYMBOL_RATE_3429, 12,
+		      &measurement, 1) == V34_DATA_QUALITY_OK && quality.loss_windows > 2u,
+	      "hook fixture did not start");
+	CHECK(publish_quality_window(&quality, &measurement, 200) ==
+		      V34_DATA_QUALITY_FREEZE_TIMING && quality.recovery.bad_windows == 1u,
+	      "hook fixture did not count a bad window");
+	measurement.window_position = 1;
+	CHECK(v34_data_quality_resume(&quality, &measurement) == V34_DATA_QUALITY_OK &&
+	      quality.recovery.bad_windows == 0u && quality.skip_window &&
+	      quality.timing_frozen && v34_data_quality_is_valid(&quality),
+	      "resume did not restart the run, or dropped the timing gate");
+	CHECK(publish_quality_window(&quality, &measurement, 200) == V34_DATA_QUALITY_OK &&
+	      quality.recovery.bad_windows == 0u && !quality.skip_window,
+	      "resume judged the window it did not see");
+	CHECK(publish_quality_window(&quality, &measurement, 200) == V34_DATA_QUALITY_OK &&
+	      quality.recovery.bad_windows == 1u,
+	      "the window after a resume was not judged");
+
+	struct v34_data_quality before = quality;
+	CHECK(v34_data_quality_retrain(&quality) == V34_DATA_QUALITY_RETRAIN &&
+	      !quality.active && quality.recovery.attempts == before.recovery.attempts + 1u &&
+	      v34_data_quality_is_valid(&quality),
+	      "retrain did not charge the allowance and stop supervision");
+	CHECK(v34_data_quality_retrain(&quality) == V34_DATA_QUALITY_INVALID_STATE &&
+	      v34_data_quality_resume(&quality, &measurement) == V34_DATA_QUALITY_INVALID_STATE,
+	      "inactive supervision accepted a guard hook");
+
+	measurement.decision_metric = 40;
+	quality = (struct v34_data_quality){ .recovery.attempts = V34_DATA_QUALITY_MAX_RETRAINS };
+	CHECK(v34_data_quality_start(&quality, V34_SYMBOL_RATE_3429, 12,
+		      &measurement, 1) == V34_DATA_QUALITY_OK,
+	      "spent fixture did not start");
+	before = quality;
+	CHECK(v34_data_quality_retrain(&quality) == V34_DATA_QUALITY_EXHAUSTED &&
+	      memcmp(&quality, &before, sizeof(quality)) == 0,
+	      "a spent allowance retrained or changed the supervisor");
+	return true;
+}
+
 int main(void)
 {
 	if (!test_training_decoder_power() ||
 	    !test_initial_state_and_carrier_profile() ||
 	    !test_carrier_phase_accumulation() ||
 	    !test_carrier_coast() ||
+	    !test_splice_restore_points() ||
+	    !test_splice_quality_hooks() ||
 	    !test_carrier_only_commit() ||
 	    !test_retained_pair_geometry(V34_EQUALIZER_TAPS, 20u) ||
 	    !test_retained_pair_geometry(V34_EQUALIZER_MAX_TAPS, 16u) ||

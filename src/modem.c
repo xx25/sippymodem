@@ -559,10 +559,11 @@ static void diag_call_end(struct modem *m, bool local, const char *reason)
 		diag_link_line(m, "link-end");
 	const struct modem_link_counters *t = &d->total;
 	modem_diag(m, "end local=%d retrains=%u rx=%u fcs=%u abt=%u itx=%u retx=%u irx=%u rejr=%u rejt=%u "
-		"t401=%u t403=%u gap=%u erased_ms=%lu reason=%s",
+		"t401=%u t403=%u gap=%u erased_ms=%lu splices=%u splice_fails=%u reason=%s",
 		local ? 1 : 0, d->retrains, t->rx_frames, t->rx_bad_fcs, t->rx_abort, t->i_tx, t->i_retx,
 		t->i_rx, t->rej_rx, t->rej_tx, t->t401, t->t403, t->gaps,
-		(unsigned long)(t->erased_samples * 1000 / MODEM_RATE), reason ? reason : "unknown");
+		(unsigned long)(t->erased_samples * 1000 / MODEM_RATE), d->splices, d->splice_fails,
+		reason ? reason : "unknown");
 }
 
 void modem_note_disconnect(struct modem *m, bool local, const char *reason)

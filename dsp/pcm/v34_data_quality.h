@@ -24,6 +24,7 @@ enum v34_data_quality_result {
 	V34_DATA_QUALITY_FREEZE_TIMING,
 	V34_DATA_QUALITY_RESUME_TIMING,
 	V34_DATA_QUALITY_RETRAIN,
+	V34_DATA_QUALITY_EXHAUSTED,
 	V34_DATA_QUALITY_INVALID_ARGUMENT,
 	V34_DATA_QUALITY_INVALID_STATE,
 };
@@ -39,11 +40,26 @@ struct v34_data_quality {
 	uint8_t loss_windows;
 	bool timing_frozen;
 	bool active;
+	/* The window in progress holds decisions supervision did not see. */
+	bool skip_window;
 };
 
 enum v34_data_quality_result v34_data_quality_init(
 	struct v34_data_quality *quality);
 bool v34_data_quality_is_valid(const struct v34_data_quality *quality);
+
+/* Another detector asks for a retrain: charge the same allowance as a
+ * quality loss. RETRAIN deactivates supervision as a loss does; EXHAUSTED
+ * leaves it unchanged. */
+enum v34_data_quality_result v34_data_quality_retrain(
+	struct v34_data_quality *quality);
+
+/* Supervision resumes after a span it did not observe: the bad-window run
+ * restarts and the window in progress is not judged. Baseline, threshold,
+ * allowance, re-arm credit and timing gate are kept. */
+enum v34_data_quality_result v34_data_quality_resume(
+	struct v34_data_quality *quality,
+	const struct v34_adaptive_equalizer_quality *measurement);
 
 /* Select the highest enabled receive rate supported by training quality.
  * Use the recent training window once available, otherwise the last online
