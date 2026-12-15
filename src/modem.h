@@ -286,6 +286,20 @@ struct lapm_state {
         bool peer_noack, acknowledged_information;
         unsigned long established_sample;
         bool received_information, sent_information;
+        /* Polls asking whether the peer still hears us after a disturbance
+         * on our side of the line; see modem_ec_probe_peer. Only a
+         * supervisory Final answers them: finals counts those. Information
+         * waits while probe_polls_out are unanswered, at most a window from
+         * probe_hold_since: their Finals then carry a current N(R). Finals
+         * owed to polls answered or given up are probe_finals_late, until
+         * two windows after the last poll, probe_poll_sample. */
+        bool peer_probe;
+        u8 peer_probe_polls, probe_polls_out, probe_finals_late;
+        unsigned long peer_probe_sample, probe_hold_since, probe_poll_sample;
+        uint32_t peer_probe_samples;
+        uint32_t finals, peer_probe_finals;
+        /* When a peer I frame last ended our enquiry: its Final may follow. */
+        unsigned long enquiry_retired_sample;
         u8  cmd_addr;
         u8  rsp_addr;
         u8 vs;
@@ -333,8 +347,9 @@ struct modem_diag {
 	uint64_t retrain_start_sample, retrain_end_sample, retrain_cause_sample;
 	const char *retrain_cause;
 	unsigned tx_bps, rx_bps, retrains;
-	/* Splice guards this call, and those that handed the link to a retrain. */
-	unsigned splices, splice_fails;
+	/* Splice guards this call, and those that handed the link to a retrain;
+	 * peer probes after them, and those the peer left unanswered. */
+	unsigned splices, splice_fails, probes, probe_silent;
 	uint8_t next_new_ns;
 	bool training, linked, ever_linked, rx_seen, in_gap, in_t403, ended;
 };
@@ -742,6 +757,26 @@ extern uint64_t modem_ec_take_retrain_request(struct modem *m);
 extern int modem_ec_resume_after_retrain(struct modem *m,
 	enum modem_reframe_direction direction);
 extern bool modem_ec_transmit_idle(const struct modem *m);
+/* Our receiver recovered from a line disturbance the peer's may not have:
+ * poll the peer now. The polls stay out of LAPM's retry accounting: no retry
+ * is counted and T401 is untouched. Like LAPM's own, they hold information
+ * until answered, so their Final is handled as LAPM's own. False when LAPM
+ * is not in data transfer or has an XID pending, a probe is already running,
+ * LAPM's own enquiry is outstanding or one recently ended without its Final,
+ * recovery is under way, either side is flow controlled, or the poll cannot
+ * be queued. */
+extern bool modem_ec_probe_peer(struct modem *m, uint16_t round_trip_samples);
+/* Call once per media block. Polls a second time halfway through a probe;
+ * true once, when neither poll drew a Final: the peer no longer hears us.
+ * The verdict claims LAPM's physical-recovery allowance, as its own
+ * unanswered enquiries do; the caller retrains. A Final, or a link that left
+ * data transfer, entered recovery or became flow controlled, ends the probe
+ * with false. */
+extern bool modem_ec_take_peer_probe(struct modem *m);
+/* A new disturbance voids a running probe: its Final may be lost to it.
+ * True when one was running. Its polls hold information until answered or
+ * until a window passes, as before. */
+extern bool modem_ec_cancel_peer_probe(struct modem *m);
 extern void modem_ec_update_timer_rate(struct modem *m, uint64_t previous_rate);
 extern enum modem_ec_compression
 modem_ec_active_compression(const struct modem *m);

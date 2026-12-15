@@ -5729,7 +5729,7 @@ static void splice_print_diag(struct modem *modem, const char *who)
 struct v34_splice_result {
 	/* The longest stall after the step: data to us, data to the far end. */
 	unsigned outage_ms, outage_far_ms;
-	unsigned retrains_us, retrains_far, splices, splice_fails;
+	unsigned retrains_us, retrains_far, splices, splice_fails, probe_silent;
 	/* Bytes that arrived out of their stream, per direction (to us, to far). */
 	unsigned long corrupt_us, corrupt_far;
 	uint64_t arrived_us, arrived_far;
@@ -5906,6 +5906,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 		.retrains_far = caller.modem->diag.retrains,
 		.splices = answerer.modem->diag.splices,
 		.splice_fails = answerer.modem->diag.splice_fails,
+		.probe_silent = answerer.modem->diag.probe_silent,
 		.corrupt_us = corrupt[0],
 		.corrupt_far = corrupt[1],
 		.arrived_us = arrived[0],
@@ -6026,7 +6027,7 @@ static bool run_v34_splice_suite(void)
 		CHECK(result.online && result.retrains_us == 0 && result.retrains_far == 0 &&
 		      (cases[i].at_least ? result.splices >= cases[i].splices :
 					   result.splices == cases[i].splices) &&
-		      result.splice_fails == 0 &&
+		      result.splice_fails == 0 && result.probe_silent == 0 &&
 		      result.outage_ms <= 4000u && result.outage_far_ms <= 4000u &&
 		      result.corrupt_us == 0 && result.corrupt_far == 0 &&
 		      result.locked_us && result.locked_far &&
@@ -6037,6 +6038,25 @@ static bool run_v34_splice_suite(void)
 		      result.splice_fails, result.outage_ms, result.outage_far_ms,
 		      result.corrupt_us, result.corrupt_far);
 	}
+	/* A splice toward the far end moves our echo and deafens the far
+	 * receiver: ours recovers, the far one does not. The unanswered poll
+	 * retrains at once; waiting for the far supervisor's own retrain took
+	 * 12.2 s here. */
+	struct v34_splice_result result;
+	if (!run_v34_splice_case(V34_SPLICE_FORWARD, 160, "AT+MS=34,0,2400,33600\r",
+			-16.5, 12u, &result))
+		return false;
+	CHECK(result.online && result.retrains_us == 1 && result.retrains_far == 1 &&
+	      result.splices == 1 && result.splice_fails == 0 && result.probe_silent == 1 &&
+	      result.outage_ms <= 10000u && result.outage_far_ms <= 10000u &&
+	      result.corrupt_us == 0 && result.corrupt_far == 0 &&
+	      result.locked_us && result.locked_far &&
+	      result.arrived_us > 0 && result.arrived_far > 0,
+	      "forward splice: online=%d retrains %u/%u splices=%u fails=%u silent=%u outage %u/%u ms "
+	      "corrupt %lu/%lu",
+	      result.online, result.retrains_us, result.retrains_far, result.splices,
+	      result.splice_fails, result.probe_silent, result.outage_ms, result.outage_far_ms,
+	      result.corrupt_us, result.corrupt_far);
 	fprintf(stderr, "[       OK ] V.34 data mode re-finds an echo moved by a playout splice\n");
 	return true;
 }

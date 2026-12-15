@@ -71,6 +71,25 @@ uint64_t modem_ec_take_retrain_request(struct modem *modem)
 	return 0;
 }
 
+bool modem_ec_probe_peer(struct modem *modem, uint16_t round_trip_samples)
+{
+	(void)modem;
+	(void)round_trip_samples;
+	return false;
+}
+
+bool modem_ec_take_peer_probe(struct modem *modem)
+{
+	(void)modem;
+	return false;
+}
+
+bool modem_ec_cancel_peer_probe(struct modem *modem)
+{
+	(void)modem;
+	return false;
+}
+
 bool modem_ec_cancel_retrain_request(struct modem *modem, uint64_t grant)
 {
 	(void)modem;

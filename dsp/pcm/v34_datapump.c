@@ -79,6 +79,8 @@ enum {
 	/* A trigger not confirmed within 50 ms lapses: about 60 scored
 	 * decisions at 2400 baud, one per symbol pair. */
 	SPLICE_GUARD_CONFIRM_SAMPLES = MODEM_RATE / 20,
+	/* The diagnostic peak ratio describes the last 4 s. */
+	SPLICE_WATCH_PEAK_SAMPLES = MODEM_RATE * 4,
 	/* Verify spans a trial may restart for want of scored decisions before
 	 * it is judged as failed. */
 	SPLICE_GUARD_STARVED_SPANS = 4,
@@ -162,6 +164,16 @@ struct splice_guard {
 	bool free_tested;
 };
 
+enum splice_watch_state {
+	SPLICE_WATCH_IDLE,
+	SPLICE_WATCH_GUARD,
+	SPLICE_WATCH_UNUSABLE,
+	SPLICE_WATCH_COOLDOWN,
+	SPLICE_WATCH_NOT_READY,
+	SPLICE_WATCH_NO_ECHO,
+	SPLICE_WATCH_ARMED,
+};
+
 /* What outlives one guard: the cooldown, the trigger awaiting confirmation,
  * the lagged tap copies and a retrain the supervisor called for meanwhile. */
 struct splice_watch {
@@ -177,6 +189,17 @@ struct splice_watch {
 	/* The supervisor called for a retrain while a guard held the line:
 	 * the guard's verdict decides whether it runs. */
 	bool retrain_due;
+	/* A guard voided a running peer probe: probe again once it settles. */
+	bool probe_owed;
+	/* Diagnostics only, reported when a retrain starts: the watch's state
+	 * on the latest sample, the largest fast/slow error ratio lately (Q8)
+	 * and triggers that never confirmed. */
+	uint8_t state;
+	uint32_t clock;
+	uint32_t peak_q8;
+	uint32_t peak_clock;
+	uint16_t lapses;
+	uint16_t rejects;
 };
 
 static const int16_t splice_guard_shift[SPLICE_GUARD_SHIFTS] = {
@@ -553,6 +576,8 @@ static int delete_v34(struct dp *dp)
 	return 0;
 }
 
+static void splice_watch_report(struct v34_datapump *datapump);
+
 static int start_local_recovery(struct v34_datapump *datapump, bool prefer_downshift)
 {
 	struct training_session training;
@@ -561,6 +586,7 @@ static int start_local_recovery(struct v34_datapump *datapump, bool prefer_downs
 
 	if (!training_session_is_online(&datapump->training))
 		return -1;
+	splice_watch_report(datapump);
 	training = datapump->training;
 	call = datapump->call;
 	result = prefer_downshift ? v34_call_downshift_receive(&call) :
@@ -723,6 +749,7 @@ static bool observe_online_quality(struct v34_datapump *datapump)
 		datapump->splice_watch.retrain_due = true;
 		return true;
 	} else if (result == V34_DATA_QUALITY_RETRAIN) {
+		modem_diag_retrain_cause(datapump->dp.modem, "quality");
 		if (start_local_recovery(datapump, true) != 0)
 			return false;
 	} else if (result != V34_DATA_QUALITY_OK) {
@@ -945,6 +972,8 @@ static enum splice_guard_action splice_guard_end(
 
 	guard->state = SPLICE_GUARD_IDLE;
 	watch->retrain_due = false;
+	bool probe_owed = watch->probe_owed;
+	watch->probe_owed = false;
 	watch->cooldown = SPLICE_GUARD_COOLDOWN_SAMPLES;
 	/* A kept best delay that came near stays when the condemned line is
 	 * handed to a retrain: it is closer than the delay the guard found. */
@@ -978,6 +1007,20 @@ static enum splice_guard_action splice_guard_end(
 	if (outcome == SPLICE_GUARD_ABANDONED)
 		/* Whatever took the receiver restarts supervision itself. */
 		return SPLICE_GUARD_PASS;
+	/* What moved our echo usually lies on the path toward the peer, so its
+	 * receiver took the same jump; ours recovering says nothing of theirs.
+	 * Ask now: a peer that stopped hearing us otherwise costs two T401
+	 * expiries before the retrain it needs. Only a settled receiver can
+	 * hear the answer: an unanswered poll proves nothing on a line our
+	 * own receiver has not recovered, which the supervisor still watches.
+	 * The probe holds our I frames until answered, a window at most, and
+	 * less when it follows a probe this guard cancelled, so an echo that
+	 * did not move, whose cause need not touch the peer, is not probed,
+	 * unless this guard voided a probe still waiting for its answer. */
+	if ((fixed || (outcome == SPLICE_GUARD_RECOVERED && probe_owed)) &&
+	    splice_guard_error_settled(splice_guard_equalizer(datapump)))
+		(void)modem_ec_probe_peer(datapump->dp.modem,
+			datapump->call.round_trip_delay_samples);
 	/* LAPM recovers what the guard erased: an out-of-sequence frame draws
 	 * our REJ, a peer whose window filled waits out its T401. A REJ sent on
 	 * suspicion could cross an I frame we then acknowledge, and a peer that
@@ -1081,6 +1124,7 @@ static bool splice_watch_sample(struct v34_datapump *datapump)
 			watch->cooldown = SPLICE_GUARD_COOLDOWN_SAMPLES;
 		watch->armed = false;
 		watch->taps.refreshes = 0;
+		watch->state = SPLICE_WATCH_UNUSABLE;
 		return false;
 	}
 	/* Only a settled line's taps are a restore point. */
@@ -1090,15 +1134,32 @@ static bool splice_watch_sample(struct v34_datapump *datapump)
 	if (watch->cooldown != 0u) {
 		watch->cooldown--;
 		watch->armed = false;
+		watch->state = SPLICE_WATCH_COOLDOWN;
 		return false;
 	}
-	if (!v34_adaptive_equalizer_error_watch_ready(equalizer) ||
-	    pcm_host_echo_active_delay_owned(&datapump->call.echo,
+	if (!v34_adaptive_equalizer_error_watch_ready(equalizer)) {
+		watch->armed = false;
+		watch->state = SPLICE_WATCH_NOT_READY;
+		return false;
+	}
+	if (pcm_host_echo_active_delay_owned(&datapump->call.echo,
 		    PCM_HOST_ECHO_FILTER_DATA) == 0u) {
 		watch->armed = false;
+		watch->state = SPLICE_WATCH_NO_ECHO;
 		return false;
 	}
+	/* Approximate: a peak older than the window gives way to the present. */
+	uint64_t scale = quality->slow_error_q16 >> 8;
+	uint64_t ratio = quality->fast_error_q16 / (scale != 0u ? scale : 1u);
+	if (ratio > UINT32_MAX)
+		ratio = UINT32_MAX;
+	if (ratio >= watch->peak_q8 ||
+	    watch->clock - watch->peak_clock > SPLICE_WATCH_PEAK_SAMPLES) {
+		watch->peak_q8 = (uint32_t)ratio;
+		watch->peak_clock = watch->clock;
+	}
 	bool high = splice_guard_error_high(quality->fast_error_q16, equalizer);
+	watch->state = watch->armed ? SPLICE_WATCH_ARMED : SPLICE_WATCH_IDLE;
 	if (!watch->armed) {
 		if (!high)
 			return false;
@@ -1112,16 +1173,48 @@ static bool splice_watch_sample(struct v34_datapump *datapump)
 	}
 	uint32_t scored = quality->error_count - watch->confirm_from;
 	if (scored < SPLICE_GUARD_CONFIRM_DECISIONS) {
-		if (++watch->confirm_samples >= SPLICE_GUARD_CONFIRM_SAMPLES)
+		if (++watch->confirm_samples >= SPLICE_GUARD_CONFIRM_SAMPLES) {
 			watch->armed = false;
+			++watch->lapses;
+		}
 		return false;
 	}
 	watch->armed = false;
 	/* A cluster that has already passed leaves the fast average low. */
-	return high &&
+	bool confirmed = high &&
 	       splice_guard_error_high(
 		       ((quality->error_total - watch->confirm_total) << 16) / scored,
 		       equalizer);
+	if (!confirmed)
+		++watch->rejects;
+	return confirmed;
+}
+
+/* Why no guard ran before a retrain: what the watch saw, and its state. */
+static void splice_watch_report(struct v34_datapump *datapump)
+{
+	const struct splice_watch *watch = &datapump->splice_watch;
+	struct v34_adaptive_equalizer *equalizer = splice_guard_equalizer(datapump);
+	const struct v34_adaptive_equalizer_quality *quality = &equalizer->quality;
+	static const char *const names[] = {
+		[SPLICE_WATCH_IDLE] = "idle", [SPLICE_WATCH_GUARD] = "guard",
+		[SPLICE_WATCH_UNUSABLE] = "unusable",
+		[SPLICE_WATCH_COOLDOWN] = "cooldown",
+		[SPLICE_WATCH_NOT_READY] = "not-ready",
+		[SPLICE_WATCH_NO_ECHO] = "no-echo", [SPLICE_WATCH_ARMED] = "armed",
+	};
+	/* As of the last sample the watch saw: a retrain the call layer starts
+	 * has already left data mode by the time it is reported. */
+	const char *state = watch->state < sizeof(names) / sizeof(names[0]) ?
+		names[watch->state] : "?";
+	uint32_t ago = watch->peak_q8 != 0u ?
+		(uint32_t)((uint64_t)(watch->clock - watch->peak_clock) * 1000u / MODEM_RATE) : 0u;
+
+	modem_diag(datapump->dp.modem,
+		"splice-watch fast=%" PRIu64 " slow=%" PRIu64 " peak=%u.%02u peak_ago_ms=%u state=%s lapses=%u rejects=%u",
+		quality->fast_error_q16 >> 16, quality->slow_error_q16 >> 16,
+		watch->peak_q8 >> 8, (watch->peak_q8 & 0xffu) * 100u / 256u, ago,
+		state, (unsigned)watch->lapses, (unsigned)watch->rejects);
 }
 
 /* One received sample, before the call consumes it. */
@@ -1132,9 +1225,12 @@ static enum splice_guard_action splice_guard_sample(
 	struct v34_adaptive_equalizer *equalizer = splice_guard_equalizer(datapump);
 	struct pcm_host_echo *echo = &datapump->call.echo;
 
+	++datapump->splice_watch.clock;
 	if (guard->state == SPLICE_GUARD_IDLE) {
 		if (!splice_watch_sample(datapump))
 			return SPLICE_GUARD_PASS;
+		datapump->splice_watch.probe_owed =
+			modem_ec_cancel_peer_probe(datapump->dp.modem);
 		const struct splice_guard_taps *taps = &datapump->splice_watch.taps;
 		*guard = (struct splice_guard){
 			.base_delay = pcm_host_echo_active_delay_owned(
@@ -1160,6 +1256,7 @@ static enum splice_guard_action splice_guard_sample(
 			equalizer->quality.fast_error_q16 >> 16,
 			equalizer->quality.slow_error_q16 >> 16, guard->base_delay);
 	}
+	datapump->splice_watch.state = SPLICE_WATCH_GUARD;
 	if (!splice_guard_line_usable(datapump))
 		return splice_guard_end(datapump, SPLICE_GUARD_ABANDONED);
 	if (++guard->elapsed >= SPLICE_GUARD_LIMIT_SAMPLES)
@@ -1334,6 +1431,19 @@ static int process_v34(
 			return DPSTAT_ERROR;
 		}
 	}
+	/* The peer went silent after our receiver recovered from a splice: it
+	 * lost us. Retrain now, fully: a rate renegotiation is data the deaf
+	 * receiver cannot read, a full retrain opens with tones it can. */
+	if (training_session_is_online(&datapump->training) &&
+	    datapump->splice_guard.state == SPLICE_GUARD_IDLE &&
+	    modem_ec_take_peer_probe(dp->modem)) {
+		modem_diag_retrain_cause(dp->modem, "peer-probe");
+		if (start_local_recovery(datapump, false) != 0) {
+			fail_training(datapump);
+			memset(transmit, 0, (size_t)count * sizeof(*transmit));
+			return DPSTAT_ERROR;
+		}
+	}
 	for (int index = 0; index < count; ++index) {
 		struct v34_call_observation observation;
 		struct v34_received_mapping_frame received;
@@ -1375,6 +1485,10 @@ static int process_v34(
 		     (observation.processed == V34_CALL_PHASE4 &&
 		      (observation.events.phase4 &
 		       V34_PHASE4_EXCHANGE_EVENT_RATE_RENEGOTIATION) != 0))) {
+			splice_watch_report(datapump);
+			/* The peer's retrain signal, or a receive failure the call
+			 * layer detected itself: it does not say which. */
+			modem_diag_retrain_cause(dp->modem, "call");
 			if (training_session_start_retrain(
 				    &datapump->training,
 				    TRAINING_REMOTE_RETRAIN) !=

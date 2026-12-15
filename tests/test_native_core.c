@@ -8936,6 +8936,356 @@ static bool test_lapm_acknowledgement_progress(void)
 	return true;
 }
 
+/* After a disturbance our receiver survived, status polls ask whether the
+ * peer still hears us. They stay out of LAPM's retry accounting, so they never
+ * bring its own retrain forward, but hold information until answered, so the
+ * Final is handled as LAPM's own. Only a supervisory Final answers; a peer I
+ * frame neither answers nor rewinds. A second poll goes out halfway, and only
+ * when neither is answered does the verdict claim LAPM's recovery allowance,
+ * so the repaired link polls again. Finals owed to polls already answered or
+ * given up, LAPM's own included, come first and are dropped. */
+static bool lapm_probe_poll_sent(struct lapm_state *l)
+{
+	frame_t *f = l->modem->packer.hdlc.get_tx_frame(l);
+	bool poll = f != NULL && f->buf[0] == l->cmd_addr &&
+		f->buf[1] == 1 && (f->buf[2] & 1);
+	if (f != NULL)
+		l->modem->packer.hdlc.tx_complete(l, f);
+	return poll;
+}
+
+static void lapm_probe_answer(struct lapm_state *l, uint8_t control, bool final, uint8_t nr)
+{
+	uint8_t wire[3] = { l->cmd_addr, control, (uint8_t)((nr << 1) | final) };
+	frame_t incoming = { .buf = wire, .count = 3 };
+	l->modem->packer.hdlc.rx_complete(l, &incoming);
+}
+
+static void lapm_probe_information(struct lapm_state *l, uint8_t *wire, frame_t *incoming)
+{
+	/* A peer I frame acknowledging nothing new. */
+	wire[0] = l->rsp_addr;
+	wire[1] = (uint8_t)(l->vr << 1);
+	wire[2] = (uint8_t)(l->va << 1);
+	incoming->count = 4;
+	memset(&lapm_sink, 0, sizeof(lapm_sink));
+	lapm_sink.result = 1;
+	l->modem->put_chars = scripted_lapm_sink;
+	l->modem->packer.hdlc.rx_complete(l, incoming);
+}
+
+static bool test_lapm_peer_probe(void)
+{
+	struct modem_driver driver = {
+		.name = "Peer probe", .start = unused_start,
+		.stop = unused_stop, .ioctl = unused_control,
+	};
+	enum { HEARD, PARTIAL, HEARD_SECOND, DOUBLE, INFORMATION, SILENT, MIDWAY,
+	       STORM, HOLD, CANCELLED, CANCELLED_LOST, BUSY_FINAL, PEER_BUSY, LOCAL_BUSY, RECOVERING, ENQUIRING,
+	       ADOPTED, RETIRED, RETRAINED, REPEATED, FLOOR, NOT_LINKED };
+	for (unsigned scenario = HEARD; scenario <= NOT_LINKED; ++scenario) {
+		struct modem *m = create_compat_modem(&driver, driver.name);
+		CHECK(m != NULL, "probe allocation failed");
+		m->caller = 0;
+		m->cfg.ec = 1;
+		m->cfg.comp = 0;
+		m->rx_rate = m->tx_rate = scenario == FLOOR ? 33600 : 4800;
+		m->state = 4;
+		CHECK(modem_ec_init(m) == 0, "probe initialization failed");
+		modem_update_status(m, STATUS_PACK_LINK);
+		struct lapm_state *l = &m->ec.lapm;
+		if (scenario == NOT_LINKED) {
+			CHECK(!modem_ec_probe_peer(m, 400) && !l->peer_probe && !l->rtx_count,
+			      "probe started before data transfer");
+			modem_ec_exit(m);
+			modem_delete(m);
+			continue;
+		}
+		uint8_t wire[] = { l->cmd_addr, 0x0f, 0, 'a' };
+		frame_t incoming = { .buf = wire, .count = 2 };
+		m->packer.hdlc.rx_complete(l, &incoming);
+		frame_t *outgoing = m->packer.hdlc.get_tx_frame(l);
+		CHECK(outgoing != NULL && outgoing->buf[1] == 0x7f, "fixture lacks SABME");
+		m->packer.hdlc.tx_complete(l, outgoing);
+		m->count = MODEM_RATE;
+		wire[1] = 0x73;
+		m->packer.hdlc.rx_complete(l, &incoming);
+		CHECK(l->state == 2 && m->state == 5, "fixture did not connect");
+		m->count += 2 * MODEM_RATE;
+		while ((outgoing = m->packer.hdlc.get_tx_frame(l)) != NULL)
+			m->packer.hdlc.tx_complete(l, outgoing);
+		struct lapm_host_read source = { .count = 0 };
+		m->dev_data = &source;
+		m->get_chars = counted_lapm_source;
+		bool window = scenario == HEARD || scenario == PARTIAL ||
+			scenario == INFORMATION || scenario == MIDWAY || scenario == STORM ||
+			scenario == HOLD;
+		if (window) {
+			/* Three of our frames in flight, none acknowledged. */
+			source.count = 4;
+			for (unsigned i = 0; i < 3; ++i) {
+				outgoing = m->packer.hdlc.get_tx_frame(l);
+				CHECK(outgoing != NULL && !(outgoing->buf[1] & 1),
+				      "fixture lacks I frame %u", i);
+				m->packer.hdlc.tx_complete(l, outgoing);
+			}
+			CHECK(l->vs == 3 && l->va == 0, "fixture window not outstanding");
+		}
+		if (scenario == ADOPTED) {
+			/* LAPM's own enquiry is out: it already holds information. */
+			m->bit_timer = 1;
+			m->bit_timer_func(m);
+			CHECK(lapm_probe_poll_sent(l) && l->rtx_count == 1,
+			      "fixture lacks an outstanding poll");
+		}
+		if (scenario == RETIRED) {
+			/* A post-retrain enquiry a peer I frame ended: its Final
+			 * may still come, behind frames we have sent since. */
+			l->retrain_poll = l->rtx_count = 1;
+			lapm_probe_information(l, wire, &incoming);
+			CHECK(!l->retrain_poll && !l->rtx_count, "fixture enquiry not retired");
+			m->count += MODEM_RATE;
+		}
+		if (scenario == LOCAL_BUSY) l->busy = 1;
+		if (scenario == RECOVERING) l->stalled_retrain = true;
+		if (scenario == ENQUIRING) l->retrain_poll = l->rtx_count = 1;
+		uint64_t grant = m->recovery_sequence;
+		bool started = modem_ec_probe_peer(m, 400);
+		if (scenario == LOCAL_BUSY || scenario == RECOVERING ||
+		    scenario == ENQUIRING || scenario == ADOPTED || scenario == RETIRED) {
+			CHECK(!started && !l->peer_probe && !l->probe_polls_out,
+			      "probe started on a link held, recovering or enquiring (%u)", scenario);
+			if (scenario == RETIRED) {
+				m->count += MODEM_RATE + MODEM_RATE / 10;
+				CHECK(modem_ec_probe_peer(m, 400), "retired enquiry blocked for good");
+			}
+			modem_ec_exit(m);
+			modem_delete(m);
+			continue;
+		}
+		/* 4800 bit/s: a 128-octet frame takes 282 ms each way; with the
+		 * 50 ms round trip and the 500 ms margin, 1114 ms. At 33600 bit/s
+		 * the sum falls under the one-second floor. */
+		unsigned span = scenario == FLOOR ? 1000u : 1114u;
+		CHECK(started && l->peer_probe && !l->rtx_count && l->probe_polls_out == 1 &&
+		      l->peer_probe_samples == span * (MODEM_RATE / 1000) &&
+		      m->recovery_sequence == grant && !l->stalled_retrain && m->diag.probes == 1,
+		      "probe did not start an uncounted status poll");
+		CHECK(lapm_probe_poll_sent(l), "probe did not send RR P=1 (%u)", scenario);
+		CHECK(!modem_ec_take_retrain_request(m),
+		      "the probe brought LAPM's own retrain forward");
+		if (window)
+			CHECK(m->packer.hdlc.get_tx_frame(l) == NULL,
+			      "information overtook the probe poll");
+		if (scenario == REPEATED)
+			CHECK(!modem_ec_probe_peer(m, 400) && m->packer.hdlc.get_tx_frame(l) == NULL,
+			      "a second probe renewed the first");
+		if (scenario == CANCELLED || scenario == CANCELLED_LOST) {
+			CHECK(modem_ec_cancel_peer_probe(m) && !l->peer_probe &&
+			      !modem_ec_cancel_peer_probe(m), "probe cancellation mismatch");
+			/* The guard that voided it ends: probe again. */
+			CHECK(modem_ec_probe_peer(m, 400) && lapm_probe_poll_sent(l) &&
+			      !l->rtx_count && l->probe_polls_out == 2 &&
+			      !modem_ec_take_retrain_request(m),
+			      "re-probe after a cancel counted a retry");
+		}
+		if (scenario == STORM) {
+			/* LAPM polls too; the probe's Final answers first. */
+			m->bit_timer = 1;
+			m->bit_timer_func(m);
+			CHECK(l->rtx_count == 1 && lapm_probe_poll_sent(l), "fixture T401 poll missing");
+			lapm_probe_answer(l, 1, true, 3);
+			CHECK(!l->rtx_count && !l->probe_polls_out && l->probe_finals_late == 1 &&
+			      !modem_ec_take_peer_probe(m) && !l->peer_probe,
+			      "LAPM's own Final was not left owed");
+			for (unsigned i = 0; i < 2; ++i) {
+				outgoing = m->packer.hdlc.get_tx_frame(l);
+				CHECK(outgoing != NULL && !(outgoing->buf[1] & 1),
+				      "information did not resume (%u)", i);
+				m->packer.hdlc.tx_complete(l, outgoing);
+			}
+			CHECK(l->vs == 5, "fixture frames not sent");
+			/* Another splice: a new probe polls before LAPM's Final lands. */
+			CHECK(modem_ec_probe_peer(m, 400) && lapm_probe_poll_sent(l),
+			      "storm re-probe refused");
+			lapm_probe_answer(l, 1, true, 3);
+			CHECK(l->state == 2 && l->vs == 5 && l->probe_polls_out == 1 &&
+			      !l->probe_finals_late, "LAPM's stale Final rewound the window");
+			lapm_probe_answer(l, 1, true, 5);
+			CHECK(l->state == 2 && l->va == 5 && !l->probe_polls_out &&
+			      !modem_ec_take_peer_probe(m) && !l->peer_probe,
+			      "the storm probe's Final mishandled");
+			modem_ec_exit(m);
+			modem_delete(m);
+			continue;
+		}
+		if (scenario == HOLD) {
+			/* Probes polling again cannot hold information past a window. */
+			m->count += 6 * MODEM_RATE / 10;
+			(void)modem_ec_take_peer_probe(m);
+			CHECK(modem_ec_cancel_peer_probe(m) && modem_ec_probe_peer(m, 400) &&
+			      l->probe_polls_out == 3, "fixture re-probe failed");
+			while ((outgoing = m->packer.hdlc.get_tx_frame(l)) != NULL) {
+				CHECK(outgoing->buf[1] & 1, "information overtook a held poll");
+				m->packer.hdlc.tx_complete(l, outgoing);
+			}
+			/* 1150 ms: past the first poll's window, short of the new
+			 * probe's own second poll. */
+			m->count += 55 * MODEM_RATE / 100;
+			(void)modem_ec_take_peer_probe(m);
+			outgoing = m->packer.hdlc.get_tx_frame(l);
+			CHECK(!l->probe_polls_out && l->probe_finals_late == 3 && outgoing != NULL &&
+			      !(outgoing->buf[1] & 1), "a re-probe renewed the hold");
+			m->packer.hdlc.tx_complete(l, outgoing);
+			modem_ec_exit(m);
+			modem_delete(m);
+			continue;
+		}
+		m->count += 3 * MODEM_RATE / 10;
+		CHECK(!modem_ec_take_peer_probe(m) && l->peer_probe &&
+		      m->packer.hdlc.get_tx_frame(l) == NULL,
+		      "probe decided or polled again before half its window");
+		uint32_t finals = l->finals;
+		switch (scenario) {
+		case INFORMATION:
+			lapm_probe_information(l, wire, &incoming);
+			lapm_probe_information(l, wire, &incoming);
+			CHECK(l->state == 2 && l->vs == 3 && l->va == 0 && l->peer_probe &&
+			      l->finals == finals,
+			      "a peer I frame answered the probe or rewound the window");
+			/* Held information cannot carry the acknowledgement: an RR does. */
+			outgoing = m->packer.hdlc.get_tx_frame(l);
+			CHECK(outgoing != NULL && outgoing->buf[1] == 1 && !(outgoing->buf[2] & 1) &&
+			      outgoing->buf[2] == (uint8_t)(l->vr << 1),
+			      "the peer's information went unacknowledged");
+			m->packer.hdlc.tx_complete(l, outgoing);
+			CHECK(l->vr == 2 && m->packer.hdlc.get_tx_frame(l) == NULL,
+			      "one RR per peer frame, or information overtook the poll");
+			break;
+		case MIDWAY:
+			/* LAPM's T401 expires while the probe waits. */
+			m->bit_timer = 1;
+			m->bit_timer_func(m);
+			CHECK(l->rtx_count == 1 && lapm_probe_poll_sent(l), "fixture T401 poll missing");
+			/* fall through */
+		case HEARD:
+		case REPEATED:
+		case FLOOR:
+			lapm_probe_answer(l, 1, true, l->vs);
+			CHECK(l->state == 2 && l->va == l->vs && !l->rtx_count &&
+			      !l->probe_polls_out && l->vs == (window ? 3 : 0),
+			      "the Final did not acknowledge or end recovery");
+			if (window) {
+				outgoing = m->packer.hdlc.get_tx_frame(l);
+				CHECK(outgoing != NULL && !(outgoing->buf[1] & 1),
+				      "information did not resume after the Final");
+				m->packer.hdlc.tx_complete(l, outgoing);
+			}
+			if (scenario == MIDWAY) {
+				/* LAPM's own Final, now unsolicited, changes nothing. */
+				uint8_t vs = l->vs;
+				lapm_probe_answer(l, 1, true, 3);
+				CHECK(l->state == 2 && l->vs == vs && l->va == 3,
+				      "a second Final rewound the window");
+			}
+			break;
+		case PARTIAL:
+			/* The peer has only our first frame: go back to N(R). */
+			lapm_probe_answer(l, 1, true, 1);
+			CHECK(l->state == 2 && l->va == 1 && l->vs == 1 && !l->probe_polls_out,
+			      "a partial Final did not go back to N(R)");
+			break;
+		case CANCELLED:
+			/* The cancelled probe's Final comes first; the new one's is late. */
+			lapm_probe_answer(l, 1, true, 0);
+			CHECK(l->probe_finals_late == 1 && !l->probe_polls_out,
+			      "the cancelled probe's Final mishandled");
+			lapm_probe_answer(l, 1, true, 0);
+			CHECK(l->state == 2 && !l->probe_finals_late, "the new probe's Final mishandled");
+			break;
+		case CANCELLED_LOST:
+			/* The guard erased the cancelled probe's Final: the new
+			 * probe's own answers it, and nothing more is owed to it. */
+			lapm_probe_answer(l, 1, true, 0);
+			CHECK(l->state == 2 && l->probe_finals_late == 1, "fixture Final mishandled");
+			break;
+		case BUSY_FINAL:
+			lapm_probe_answer(l, 5, true, 0);
+			CHECK(l->peer_busy && l->state == 2, "an RNR Final did not mark the peer busy");
+			break;
+		case PEER_BUSY:
+			lapm_probe_answer(l, 5, false, 0);
+			break;
+		case RETRAINED:
+			CHECK(modem_ec_resume_after_retrain(m, MODEM_REFRAME_BOTH) == 0 &&
+			      !l->probe_polls_out, "fixture resume failed");
+			while ((outgoing = m->packer.hdlc.get_tx_frame(l)) != NULL)
+				m->packer.hdlc.tx_complete(l, outgoing);
+			break;
+		}
+		m->count += 3 * MODEM_RATE / 10;
+		bool ended = scenario != SILENT && scenario != HEARD_SECOND &&
+			scenario != INFORMATION && scenario != DOUBLE;
+		CHECK(!modem_ec_take_peer_probe(m) && l->peer_probe == !ended,
+		      "probe ended wrongly at half its window (%u)", scenario);
+		if (!ended)
+			CHECK(lapm_probe_poll_sent(l) && !l->rtx_count && l->probe_polls_out == 2 &&
+			      !modem_ec_take_retrain_request(m),
+			      "the second poll did not go out uncounted");
+		if (scenario == HEARD_SECOND)
+			lapm_probe_answer(l, 1, true, 0);
+		if (scenario == DOUBLE) {
+			/* Both polls answered: the second Final is late and dropped. */
+			lapm_probe_answer(l, 1, true, 0);
+			CHECK(!l->probe_polls_out && l->probe_finals_late == 1, "first Final mishandled");
+			lapm_probe_answer(l, 1, true, 0);
+			CHECK(l->state == 2 && !l->probe_finals_late, "late Final mishandled");
+		}
+		bool expect = scenario == SILENT || scenario == INFORMATION;
+		/* Past one window: the second poll still has its own. */
+		m->count += 6 * MODEM_RATE / 10;
+		CHECK(!modem_ec_take_peer_probe(m) && l->peer_probe == expect,
+		      "probe decided before the second poll's window");
+		m->count += 5 * MODEM_RATE / 10;
+		bool silent = modem_ec_take_peer_probe(m);
+		CHECK(silent == expect && !l->peer_probe &&
+		      m->diag.probe_silent == expect, "probe verdict mismatch (%u)", scenario);
+		CHECK(!modem_ec_take_peer_probe(m), "probe verdict repeated");
+		if (expect) {
+			/* A window after the first poll the Finals were presumed
+			 * lost: information resumed, the Finals became late. */
+			CHECK(!l->probe_polls_out && l->probe_finals_late == 2 &&
+			      l->vs == (window ? 3 : 0), "probe polls lost count");
+			if (scenario == INFORMATION) {
+				outgoing = m->packer.hdlc.get_tx_frame(l);
+				CHECK(outgoing != NULL && !(outgoing->buf[1] & 1),
+				      "unanswered polls still hold information");
+				m->packer.hdlc.tx_complete(l, outgoing);
+				/* One comes after all: counted, dropped, no rewind. */
+				lapm_probe_answer(l, 1, true, 0);
+				CHECK(l->state == 2 && l->vs == 4 && l->va == 0 &&
+				      l->probe_finals_late == 1, "a late Final rewound the window");
+				m->count += 12 * MODEM_RATE / 10;
+				(void)modem_ec_take_peer_probe(m);
+				CHECK(!l->probe_finals_late, "late Finals never forgotten");
+			}
+			CHECK(l->stalled_retrain && m->recovery_sequence != grant &&
+			      !modem_ec_take_retrain_request(m),
+			      "silent probe did not claim LAPM recovery");
+			CHECK(modem_ec_resume_after_retrain(m, MODEM_REFRAME_BOTH) == 0 &&
+			      !l->probe_finals_late, "silent resume failed");
+			CHECK(lapm_probe_poll_sent(l), "the repaired link did not poll afresh");
+		} else {
+			CHECK(m->recovery_sequence == grant && !l->stalled_retrain,
+			      "probe claimed LAPM recovery");
+		}
+		modem_ec_exit(m);
+		modem_delete(m);
+	}
+	memset(&lapm_sink, 0, sizeof(lapm_sink));
+	return true;
+}
+
 static bool test_lapm_idle_tx_verification(void)
 {
 	struct modem_driver driver = {
@@ -12924,6 +13274,7 @@ int main(void)
 		{ "LAPM passive establishment recovery", test_lapm_passive_establishment_recovery },
 		{ "LAPM establishment recovery", test_lapm_establishment_recovery },
 		{ "LAPM idle transmit verification", test_lapm_idle_tx_verification },
+		{ "LAPM peer probe after a local disturbance", test_lapm_peer_probe },
 		{ "LAPM transmit recovery observations", test_lapm_transmit_recovery_observations },
 		{ "deferred LAPM recovery grant", test_lapm_deferred_recovery_grant },
 		{ "bounded LAPM stalled retrain", test_lapm_stalled_retrain },

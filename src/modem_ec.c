@@ -83,6 +83,9 @@ enum {
 	/* Faster XIDs must not shorten the initial physical-recovery allowance. */
 	LAPM_XID_RETRAIN_POLLS = 9,
 	LAPM_XID_SHORT_RECOVERY_RETRY = 4,
+	/* A peer probe waits one frame each way, the round trip and this. */
+	LAPM_PEER_PROBE_MARGIN_MS = 500,
+	LAPM_PEER_PROBE_MIN_MS = 1000,
 };
 
 static bool xid_pending(const struct lapm_state *l);
@@ -1226,6 +1229,16 @@ static void push_rest_data(struct modem *m, int bits)
 	l->modem->packer_process = NULL;
 }
 
+static bool unpolled_rr_is_queued(const struct lapm_state *l, u8 addr)
+{
+	for (const frame_t *frame = l->tx_ctrl; frame != l->ctrl_list;
+	     frame = frame->next)
+		if (FRAME_ADDR(frame) == addr && FRAME_CTRL(frame) == FRAME_S_RR &&
+		    !(frame->buf[2] & 1))
+			return true;
+	return false;
+}
+
 /* info frame process */
 static int rx_info(struct lapm_state *l, frame_t *f)
 {
@@ -1272,6 +1285,7 @@ static int rx_info(struct lapm_state *l, frame_t *f)
 		TIMER_STOP(l);
 		l->peer_busy = 0;
 		l->retrain_poll = 0;
+		l->enquiry_retired_sample = l->modem->count;
 	}
 	bool pending;
 	int ret = write_info_payload(l, f->buf + 3, payload_length, &pending);
@@ -1296,11 +1310,16 @@ static int rx_info(struct lapm_state *l, frame_t *f)
 	/* response I,RR,RNR */
 	if (l->busy)
 		TX_RNR(l,FRAME_ADDR(f),FRAME_I_PF(f));
-	/* Timer recovery holds outgoing I frames until Final; they cannot
-	 * carry the acknowledgement of newly accepted peer information. */
-	else if ( l->peer_busy || l->rtx_count || FRAME_I_PF(f) ||
-		  !tx_info(l) )
-		TX_RR(l,FRAME_ADDR(f),FRAME_I_PF(f));
+	/* Timer recovery and a peer probe hold outgoing I frames until Final;
+	 * they cannot carry the acknowledgement of newly accepted information.
+	 * Under a probe one unsent RR serves: it takes the current N(R) when
+	 * sent, and a ring filled with them would refuse LAPM's own poll. */
+	else if ( l->peer_busy || l->rtx_count || l->probe_polls_out ||
+		  FRAME_I_PF(f) || !tx_info(l) ) {
+		if (!(l->probe_polls_out && !FRAME_I_PF(f) &&
+		      unpolled_rr_is_queued(l, FRAME_ADDR(f))))
+			TX_RR(l,FRAME_ADDR(f),FRAME_I_PF(f));
+	}
 	return 0;
 }
 
@@ -1319,7 +1338,26 @@ static void rx_supervisory(struct lapm_state *l, frame_t *f)
 	bool pf = FRAME_S_PF(f);
 	bool retrain_response = !command && l->retrain_poll && l->rtx_count && pf;
 
-	if (!command && !l->rtx_count && pf) {
+	/* Finals come in poll order. One owed to a probe poll answered or
+	 * given up already comes first: counted, then dropped, since frames
+	 * sent since have overtaken its N(R), even if LAPM polls meanwhile. */
+	if (!command && pf && l->probe_finals_late) {
+		--l->probe_finals_late;
+		++l->finals;
+		return;
+	}
+	/* A probe poll held information like LAPM's own, so whichever poll
+	 * this answers, its N(R) is current. Information resumes; Finals owed
+	 * to the other polls, LAPM's own counted ones included, become late. */
+	bool probe_final = !command && pf && l->probe_polls_out;
+	bool solicited = !command && pf && (l->rtx_count || probe_final);
+	if (probe_final) {
+		unsigned owed = l->probe_polls_out - 1u + (unsigned)l->rtx_count;
+		l->probe_finals_late = owed < UINT8_MAX ? (u8)owed : UINT8_MAX;
+		l->probe_polls_out = 0;
+	}
+
+	if (!command && pf && !solicited) {
 		EC_ERR("rx_super: unsolisited final response!\n");
 		return;
 	}
@@ -1352,8 +1390,9 @@ static void rx_supervisory(struct lapm_state *l, frame_t *f)
 		tx_status(l, l->rsp_addr, pf);
 		return;
 	}
-	if ((l->rtx_count && pf) ||
-	    (control == FRAME_S_REJ && !l->rtx_count)) {
+	if (solicited)
+		++l->finals;
+	if (solicited || (control == FRAME_S_REJ && !l->rtx_count)) {
 		reject_info(l);
 		TIMER_STOP(l);
 	}
@@ -1615,7 +1654,8 @@ static frame_t *lapm_get_tx_frame(void *framer)
 	/* get info frame */
 	/* V.42 8.4.6/8.4.8: clearing peer busy with an ordinary RR/REJ must
 	 * not release information while our recovery enquiry is outstanding. */
-	if (l->peer_busy || l->rtx_count || xid_pending(l) || l->state != LAPM_DATA)
+	if (l->peer_busy || l->rtx_count || l->probe_polls_out || xid_pending(l) ||
+	    l->state != LAPM_DATA)
 		return 0;
 	if ( l->tx_info == l->info_list && !tx_info(l) )
 		return 0;
@@ -1867,6 +1907,8 @@ static void reset_lapm_link(struct lapm_state *l)
 	l->busy = 0;
 	l->peer_busy = 0;
 	l->retrain_poll = 0;
+	l->peer_probe = false;
+	l->probe_polls_out = l->probe_finals_late = 0;
 	l->accept_sabme_retry = false;
 	l->initial_sabme_retries = 0;
 	l->initial_sabme_sample = 0;
@@ -2268,6 +2310,10 @@ int modem_ec_resume_after_retrain(struct modem *m,
 		return -1;
 	if (modem_reframe(m, direction) != 0)
 		return -1;
+	/* A retrain ends any probe and erases its polls; LAPM's enquiry below
+	 * asks again when information is outstanding. */
+	l->peer_probe = false;
+	l->probe_polls_out = l->probe_finals_late = 0;
 	/* V.42 7.10.2/7.11 also suspend and resume protocol establishment.
 	 * Keep XID/SABME, compression selection and T401 progress; an unfinished
 	 * wire frame is recovered by the existing retransmission procedure. */
@@ -2298,6 +2344,147 @@ int modem_ec_resume_after_retrain(struct modem *m,
 	/* The enquiry's rtx_count already gates information. Preserve the peer's
 	 * actual RNR state and continue under retained T401/N400. */
 	return start_tx_enquiry(l);
+}
+
+static unsigned int frame_ms(unsigned int octets, uint64_t rate)
+{
+	if (rate == 0)
+		rate = LAPM_TIMER_FALLBACK_BIT_RATE / 2;
+	if (octets == 0)
+		octets = LAPM_DFLT_INFO_SIZE;
+	return (unsigned int)(((uint64_t)(octets + LAPM_TIMER_FRAME_OVERHEAD_OCTETS) *
+		LAPM_TIMER_STUFFED_BITS_PER_OCTET * 1000 + rate - 1) / rate);
+}
+
+/* V.42 8.4.7 obliges a Final for a poll; without one, only two T401
+ * expiries (about 7 s) would tell that the peer stopped hearing us. The probe
+ * never enters LAPM's retry arithmetic, so it cannot bring LAPM's own retrain
+ * forward. Its polls hold information as LAPM's do, so every Final, whichever
+ * poll it answers, carries an N(R) no frame of ours has overtaken, and is
+ * handled as LAPM's solicited Final. Only a supervisory Final answers: a peer
+ * I frame carries an N(R) written before our poll, and a deaf peer may keep
+ * sending them. Two control slots stay free for LAPM's own frames. */
+static bool queue_probe_poll(struct lapm_state *l)
+{
+	if (l->ctrl_list->next == l->tx_ctrl ||
+	    l->ctrl_list->next->next == l->tx_ctrl ||
+	    l->ctrl_list->next->next->next == l->tx_ctrl ||
+	    l->probe_polls_out == UINT8_MAX ||
+	    tx_status(l, l->cmd_addr, 1) != 0)
+		return false;
+	++l->peer_probe_polls;
+	if (l->probe_polls_out++ == 0)
+		l->probe_hold_since = l->modem->count;
+	l->probe_poll_sample = l->modem->count;
+	return true;
+}
+
+bool modem_ec_probe_peer(struct modem *m, uint16_t round_trip_samples)
+{
+	if (m == NULL || !m->cfg.ec || m->get_bits != modem_hdlc_get_bits ||
+	    m->put_bits != modem_hdlc_put_bits ||
+	    (m->state != STATE_MODEM_ONLINE && m->state != STATE_COMMAND_ONLINE))
+		return false;
+	struct lapm_state *l = &m->ec.lapm;
+	/* An enquiry a peer I frame ended may still draw its Final, carrying
+	 * an N(R) from before what we sent since: leave it two seconds. LAPM's
+	 * own running enquiry already holds information and polls again. */
+	if (l->state != LAPM_DATA || xid_pending(l) || l->peer_probe ||
+	    l->rtx_count || l->retrain_poll || l->stalled_retrain || l->busy ||
+	    l->peer_busy ||
+	    (l->enquiry_retired_sample != 0 &&
+	     m->count - l->enquiry_retired_sample < 2UL * MODEM_RATE))
+		return false;
+	/* A Final owed to a probe a guard cancelled may answer this one: a
+	 * guard so often erases it that requiring more would call a healthy
+	 * peer silent, while a false hearing only leaves LAPM's own recovery. */
+	l->peer_probe_polls = 0;
+	if (!queue_probe_poll(l))
+		return false;
+	unsigned int ms = frame_ms(l->tx_info_size, m->tx_rate) +
+		frame_ms(l->rx_info_size, m->rx_rate) +
+		(unsigned int)round_trip_samples * 1000u / MODEM_RATE +
+		LAPM_PEER_PROBE_MARGIN_MS;
+	if (ms < LAPM_PEER_PROBE_MIN_MS)
+		ms = LAPM_PEER_PROBE_MIN_MS;
+	l->peer_probe = true;
+	l->peer_probe_sample = m->count;
+	l->peer_probe_samples = ms * (MODEM_RATE / 1000);
+	l->peer_probe_finals = l->finals;
+	++m->diag.probes;
+	/* The second poll goes out at half this, the verdict at one and a half:
+	 * one lost poll or Final, or a reply queued behind the peer's frames,
+	 * does not make a healthy peer silent. */
+	char state[96];
+	modem_ec_diag_state(m, state, sizeof(state));
+	modem_diag(m, "peer-probe start window_ms=%u verdict_ms=%u %s", ms,
+		ms + ms / 2, state);
+	return true;
+}
+
+bool modem_ec_take_peer_probe(struct modem *m)
+{
+	if (m == NULL || !m->cfg.ec)
+		return false;
+	struct lapm_state *l = &m->ec.lapm;
+	/* Information waits a window at most, however often probes poll
+	 * again: then the Finals are presumed lost, and should they still come
+	 * they are dropped. Two windows after the last poll they are forgotten,
+	 * so they cannot take a later Final. */
+	bool expired = l->probe_polls_out &&
+		m->count - l->probe_hold_since >= l->peer_probe_samples;
+	if (expired) {
+		modem_diag(m, "peer-probe unanswered polls=%u", (unsigned)l->probe_polls_out);
+		unsigned late = (unsigned)l->probe_finals_late + l->probe_polls_out;
+		l->probe_finals_late = late < UINT8_MAX ? (u8)late : UINT8_MAX;
+		l->probe_polls_out = 0;
+	}
+	if (l->probe_finals_late &&
+	    m->count - l->probe_poll_sample >= 2UL * l->peer_probe_samples)
+		l->probe_finals_late = 0;
+	if (!l->peer_probe)
+		return false;
+	unsigned long elapsed = m->count - l->peer_probe_sample;
+	unsigned int ms = (unsigned int)(elapsed * 1000u / MODEM_RATE);
+	if ((int32_t)(l->finals - l->peer_probe_finals) > 0) {
+		l->peer_probe = false;
+		modem_diag(m, "peer-probe heard ms=%u polls=%u", ms,
+			(unsigned)l->peer_probe_polls);
+		return false;
+	}
+	if (m->get_bits != modem_hdlc_get_bits || m->put_bits != modem_hdlc_put_bits ||
+	    l->state != LAPM_DATA || l->stalled_retrain || l->busy || l->peer_busy) {
+		l->peer_probe = false;
+		modem_diag(m, "peer-probe dropped ms=%u", ms);
+		return false;
+	}
+	/* A full control ring tries again next block; a hold that just expired
+	 * lets information out first. The verdict waits a block at least. */
+	if (l->peer_probe_polls < 2 && elapsed >= l->peer_probe_samples / 2 &&
+	    !expired && queue_probe_poll(l))
+		return false;
+	if (elapsed < l->peer_probe_samples + l->peer_probe_samples / 2)
+		return false;
+	l->peer_probe = false;
+	++m->diag.probe_silent;
+	/* The resumed link then sends a fresh counted poll, as after LAPM's
+	 * own recovery, and LAPM does not ask for a second retrain meanwhile. */
+	claim_retrain_request(l);
+	char state[96];
+	modem_ec_diag_state(m, state, sizeof(state));
+	modem_diag(m, "peer-probe silent ms=%u %s rx_age_ms=%ld", ms, state,
+		modem_diag_rx_age_ms(m));
+	return true;
+}
+
+bool modem_ec_cancel_peer_probe(struct modem *m)
+{
+	if (m == NULL || !m->cfg.ec || !m->ec.lapm.peer_probe)
+		return false;
+	m->ec.lapm.peer_probe = false;
+	modem_diag(m, "peer-probe cancelled ms=%u",
+		(unsigned int)((m->count - m->ec.lapm.peer_probe_sample) * 1000u / MODEM_RATE));
+	return true;
 }
 
 int modem_ec_init(struct modem *m)
