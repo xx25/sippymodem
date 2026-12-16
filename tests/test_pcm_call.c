@@ -1202,6 +1202,12 @@ static bool endpoint_octet(
 			return false;
 		if (endpoint->call.local_role == V90_DIGITAL_MODEM)
 			endpoint->upstream_received_delay = UINT32_MAX;
+		/* The measured round trip sizes the digital wait for E before Ed. */
+		CHECK(endpoint->call.local_role != V90_DIGITAL_MODEM ||
+		      !pcm_call_uses_conventional_upstream(&endpoint->call) ||
+		      endpoint->call.state.data_path.digital.round_trip_delay_samples ==
+			      endpoint->call.round_trip_delay_samples,
+		      "the digital path lost the measured round trip");
 		endpoint->phase4_boundary_checked = true;
 		endpoint->data_path_started = true;
 	}

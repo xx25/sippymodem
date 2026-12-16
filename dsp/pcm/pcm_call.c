@@ -4492,6 +4492,10 @@ enum pcm_call_result pcm_call_start_data_path(struct pcm_call *call)
 				call->enabled_downstream_rate_mask,
 				call->phase3_configuration.digital.jd
 					.rate_renegotiation_constellation));
+		if (result == PCM_CALL_OK)
+			result = digital_path_result(
+				v90_digital_path_set_round_trip_delay(
+					&path, call->round_trip_delay_samples));
 		if (result != PCM_CALL_OK)
 			return result;
 		next.state.data_path.digital = path;

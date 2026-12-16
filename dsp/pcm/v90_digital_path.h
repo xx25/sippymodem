@@ -67,6 +67,14 @@ enum {
 				V90_DIGITAL_PATH_RRN_FRAME_CAPACITY ?
 			V90_DIGITAL_PATH_CANDIDATE_FRAME_CAPACITY :
 			V90_DIGITAL_PATH_RRN_FRAME_CAPACITY,
+	/* The initial wait for E spans this many of the peer's CP records plus
+	 * the round trip: the record in flight when our MP-prime lands, the
+	 * extra one a MultiTech sends after it, and one spare. E always ends
+	 * the wait first; the bound only matters when E is lost, and then the
+	 * upstream B1 cannot start anyway, so a generous bound costs nothing. */
+	V90_DIGITAL_PATH_ED_HOLD_CP_RECORDS = 3,
+	/* Two MP-prime records of framing, E itself and receiver latency. */
+	V90_DIGITAL_PATH_ED_HOLD_ALLOWANCE_SAMPLES = 1000,
 };
 
 union v90_digital_path_downstream {
@@ -103,6 +111,17 @@ struct v90_digital_path {
 	/* Six-symbol silence phase, then 0..408 Rt/Rt-bar symbols. The completed
 	 * downstream control coder stays owned across this uncoded interval. */
 	uint16_t reconditioning_symbols;
+	/* Interop exception to V.90 9.4.1.4, in startup and rate renegotiation
+	 * alike. The spec sends Ed after the first CP-prime, but an analogue
+	 * modem may repeat CP-prime until our MP-prime reaches it (9.4.2.4),
+	 * and Ed arriving inside that repeat corrupted its B1 on field modems.
+	 * The first CP-prime instead arms this bounded wait for E; on expiry Ed
+	 * is sent as the spec has it. Zero when no wait is armed. */
+	uint32_t ed_hold_remaining_samples;
+	uint16_t round_trip_delay_samples;
+	/* The last wait ran out and Ed went without E: a field diagnostic.
+	 * Each arming clears it. */
+	bool ed_hold_expired;
 	enum g711_law law;
 	enum v34_constellation_size rate_renegotiation_constellation;
 	enum v90_digital_path_downstream_stage downstream_stage;
@@ -123,6 +142,11 @@ enum v90_digital_path_result v90_digital_path_init(
 	enum v34_constellation_size rate_renegotiation_constellation);
 
 bool v90_digital_path_is_valid(const struct v90_digital_path *path);
+
+/* Record the measured round trip that bounds the initial wait for E before
+ * Ed. Accepted only before that wait is armed; zero is a valid delay. */
+enum v90_digital_path_result v90_digital_path_set_round_trip_delay(
+	struct v90_digital_path *path, uint16_t round_trip_delay_samples);
 bool v90_digital_path_has_failed(const struct v90_digital_path *path);
 bool v90_digital_path_downstream_is_online(
 	const struct v90_digital_path *path);
@@ -149,7 +173,8 @@ enum v90_digital_path_result v90_digital_path_start_cleardown(
 	struct v90_digital_path *path);
 
 /* Clock the independent downstream transmitter while the call controller
- * qualifies an incoming full-retrain preamble. */
+ * qualifies an incoming full-retrain preamble. Upstream is not clocked, so
+ * neither is the initial wait for E: only the sampling calls count it down. */
 enum v90_digital_path_result v90_digital_path_transmit(
 	struct v90_digital_path *path,
 	pcm_frame_source source, void *source_context,

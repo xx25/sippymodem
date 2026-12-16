@@ -5,6 +5,7 @@
 #include "g711.h"
 #include "memory_region.h"
 #include "pcm_rate.h"
+#include "v34_constellation.h"
 #include "v34_data_quality.h"
 #include "v34_mp.h"
 #include "v34_survivor.h"
@@ -168,7 +169,15 @@ bool v90_digital_path_is_valid(const struct v90_digital_path *path)
 	    (path->data_mapping_ready &&
 	     (!v90_pcm_mapping_is_valid(&path->data_mapping) ||
 	      path->data_mapping.kind != V90_CP_DATA ||
-	      path->data_mapping.law != path->law)))
+	      path->data_mapping.law != path->law)) ||
+	    (path->ed_hold_expired && path->ed_hold_remaining_samples != 0u) ||
+	    (path->ed_hold_remaining_samples != 0u &&
+	     (path->cleardown_requested ||
+	      !path->data_mapping_ready ||
+	      path->upstream_stage != V90_DIGITAL_PATH_UPSTREAM_STARTUP ||
+	      path->upstream.startup.stage != V90_UPSTREAM_RX_STAGE_E ||
+	      path->downstream_stage != V90_DIGITAL_PATH_DOWNSTREAM_TRAINING ||
+	      path->downstream.training.ed_requested)))
 		return false;
 	return downstream_is_valid(path) && upstream_is_valid(path);
 }
@@ -228,6 +237,17 @@ bool v90_digital_path_has_failed(const struct v90_digital_path *path)
 	return v90_digital_path_is_valid(path) && path->failed;
 }
 
+enum v90_digital_path_result v90_digital_path_set_round_trip_delay(
+	struct v90_digital_path *path, uint16_t round_trip_delay_samples)
+{
+	if (!v90_digital_path_is_valid(path) || path->failed)
+		return V90_DIGITAL_PATH_INVALID_ARGUMENT;
+	if (path->ed_hold_remaining_samples != 0u)
+		return V90_DIGITAL_PATH_SEQUENCE_MISMATCH;
+	path->round_trip_delay_samples = round_trip_delay_samples;
+	return V90_DIGITAL_PATH_OK;
+}
+
 bool v90_digital_path_downstream_is_online(
 	const struct v90_digital_path *path)
 {
@@ -269,6 +289,7 @@ enum v90_digital_path_result v90_digital_path_start_cleardown(
 		path->pending_upstream_count = 0u;
 		path->pending_upstream_head = 0u;
 		path->downstream.training.ed_requested = false;
+		path->ed_hold_remaining_samples = 0u;
 		path->cleardown_requested = true;
 		return V90_DIGITAL_PATH_OK;
 	}
@@ -679,6 +700,56 @@ static enum v90_digital_path_result request_ed(
 		       V90_DIGITAL_PATH_OK : V90_DIGITAL_PATH_INTERNAL_ERROR;
 }
 
+/* CP records at the peer's own frame length and symbol rate, the round trip
+ * our MP-prime needs to reach the peer, and the allowance. */
+static uint32_t ed_hold_samples(
+	const struct v90_digital_path *path,
+	const struct v90_cp_parameters *parameters)
+{
+	const struct v34_phase3_profile *profile =
+		&path->upstream.startup.state.e.transmitting_profile;
+	uint64_t bits = v90_cp_frame_bits(parameters);
+	uint64_t per_symbol = v34_constellation_bits_per_symbol(
+		path->control_symbols.constellation);
+	uint64_t divisor = per_symbol * profile->symbol_rate_numerator;
+	uint64_t record;
+
+	if (bits == 0u || divisor == 0u ||
+	    profile->symbol_rate_denominator == 0u)
+		return 0u;
+	record = (bits * 8000u * profile->symbol_rate_denominator +
+		  divisor - 1u) / divisor;
+	return (uint32_t)(V90_DIGITAL_PATH_ED_HOLD_CP_RECORDS * record +
+			  path->round_trip_delay_samples +
+			  V90_DIGITAL_PATH_ED_HOLD_ALLOWANCE_SAMPLES);
+}
+
+/* V.90 9.4.1.4 sends Ed once CP-prime is received. Wait for E instead (see
+ * ed_hold_remaining_samples), unless a cleardown has been requested. */
+static enum v90_digital_path_result arm_ed_hold(
+	struct v90_digital_path *path,
+	const struct v90_cp_parameters *parameters)
+{
+	uint32_t samples;
+
+	if (path->cleardown_requested)
+		return request_ed(path, parameters);
+	if (path->downstream_stage !=
+		    V90_DIGITAL_PATH_DOWNSTREAM_TRAINING ||
+	    !path->data_mapping_ready ||
+	    path->ed_hold_remaining_samples != 0u ||
+	    !v90_pcm_mapping_matches_transmit(
+		    &path->data_mapping, parameters,
+		    path->data_mapping.law))
+		return V90_DIGITAL_PATH_SEQUENCE_MISMATCH;
+	samples = ed_hold_samples(path, parameters);
+	if (samples == 0u)
+		return request_ed(path, parameters);
+	path->ed_hold_remaining_samples = samples;
+	path->ed_hold_expired = false;
+	return V90_DIGITAL_PATH_OK;
+}
+
 static enum v90_digital_path_result startup_result(
 	struct v90_digital_path *path,
 	enum v90_upstream_rx_result result,
@@ -689,7 +760,9 @@ static enum v90_digital_path_result startup_result(
 		return V90_DIGITAL_PATH_OK;
 	case V90_UPSTREAM_RX_E_COMPLETE:
 		/* E can replace a lost CP-prime acknowledgement. The transmitter
-		 * still finishes a complete MP-prime record before emitting Ed. */
+		 * still finishes a complete MP-prime record before emitting Ed.
+		 * E also ends a wait armed by CP-prime: exactly one Ed request. */
+		path->ed_hold_remaining_samples = 0u;
 		if (path->downstream_stage == V90_DIGITAL_PATH_DOWNSTREAM_TRAINING &&
 		    !path->downstream.training.ed_requested)
 			return request_ed(path, &path->upstream.startup.data_parameters);
@@ -699,8 +772,10 @@ static enum v90_digital_path_result startup_result(
 	case V90_UPSTREAM_RX_REQUEST_MP_PRIME:
 		return request_mp_prime(path, event);
 	case V90_UPSTREAM_RX_REQUEST_ED:
-		return request_ed(path, event);
+		return arm_ed_hold(path, event);
 	case V90_UPSTREAM_RX_REQUEST_SILENCE:
+		/* Not held for E: the peer answers CPs-prime with silence and a
+		 * fresh CP, never E. */
 		if (!path->rate_renegotiation_active || path->downstream_stage !=
 			    V90_DIGITAL_PATH_DOWNSTREAM_TRAINING)
 			return V90_DIGITAL_PATH_SEQUENCE_MISMATCH;
@@ -811,12 +886,22 @@ static enum v90_digital_path_result receive_upstream(
 		return V90_DIGITAL_PATH_OK;
 	if (path->upstream_stage == V90_DIGITAL_PATH_UPSTREAM_STARTUP) {
 		struct v90_cp_parameters event = { 0 };
+		bool holding = path->ed_hold_remaining_samples != 0u;
 		enum v90_upstream_rx_result result = v90_upstream_rx_sample(
 			&path->upstream.startup, sample, &event);
+		enum v90_digital_path_result path_result;
 
 		path->control_symbols =
 			path->upstream.startup.control_symbols;
-		return startup_result(path, result, &event);
+		path_result = startup_result(path, result, &event);
+		/* E on this sample already cleared the wait and requested Ed. */
+		if (path_result != V90_DIGITAL_PATH_OK || !holding ||
+		    path->ed_hold_remaining_samples == 0u ||
+		    --path->ed_hold_remaining_samples != 0u)
+			return path_result;
+		path->ed_hold_expired = true;
+		return request_ed(
+			path, &path->upstream.startup.data_parameters);
 	}
 	{
 		struct v34_survivor_decision current = { 0 };

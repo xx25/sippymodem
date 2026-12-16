@@ -714,8 +714,500 @@ static bool verify_final_downstream_exchange(
 	return true;
 }
 
+enum ed_hold_probe {
+	/* Delay each direction and repeat CP-prime as field modems do; Ed must
+	 * follow the peer's E, never precede it. */
+	ED_HOLD_DELAYED_LINE,
+	/* The peer repeats CP-prime past the whole bound; the real countdown
+	 * expires and Ed goes before E. */
+	ED_HOLD_EXPIRY,
+	/* The wait expires one sample before, on, or one sample after the
+	 * sample E completes (trace->tie_offset of -1, 0, +1). */
+	ED_HOLD_SAME_SAMPLE,
+	/* A local cleardown during the wait cancels it. */
+	ED_HOLD_CLEARDOWN,
+	/* Online, start a rate renegotiation; its Ed must also follow E. */
+	ED_HOLD_RENEGOTIATION,
+};
+
+struct ed_hold_trace {
+	size_t armed_clock;
+	size_t e_clock;
+	int tie_offset;
+};
+
+struct ed_hold_line {
+	size_t one_way_delay;
+	size_t extra_cp_prime_records;
+	/* Rows in the peer's data CP; a MultiTech sends six. */
+	uint8_t cp_rows;
+};
+
+enum {
+	ED_HOLD_MAX_ONE_WAY_DELAY = 2048,
+	ED_HOLD_CLEARDOWN_LIMIT = 16000,
+};
+
+static bool verify_ed_hold_exchange(
+	const struct v90_phase4_cp_line_tx *cp_transmit,
+	const struct v90_phase4_cp_line_rx *cp_receive,
+	const struct v90_phase4_digital_transmit_handoff *digital,
+	const struct v90_phase4_analog_receive_handoff *analog,
+	const struct v90_cp_parameters *training,
+	const struct ed_hold_line *line, enum ed_hold_probe probe,
+	struct ed_hold_trace *trace)
+{
+	size_t one_way_delay = line->one_way_delay;
+	size_t extra_cp_prime_records = line->extra_cp_prime_records;
+	static uint8_t upstream_line[ED_HOLD_MAX_ONE_WAY_DELAY];
+	static uint8_t downstream_line[ED_HOLD_MAX_ONE_WAY_DELAY];
+	struct v90_cp_parameters data_cp = *training;
+	struct v90_phase4_analog_handoff analog_handoff = {
+		.transmit = *cp_transmit,
+		.receive = analog->receiver,
+		.rate_renegotiation_constellation = V34_CONSTELLATION_4_POINT,
+	};
+	struct v90_phase4_digital_handoff digital_handoff = {
+		.transmit = *digital,
+		.receive = *cp_receive,
+		.peer_upstream_rate_mask = training->upstream_rate_mask,
+	};
+	struct v90_analog_path analog_path;
+	struct v90_digital_path digital_path;
+	struct downstream_source downstream_source = { 0 };
+	struct upstream_source upstream_source = {
+		.received_delay = UINT16_MAX,
+	};
+	uint16_t round_trip = (uint16_t)(2u * one_way_delay);
+	size_t limit = (probe == ED_HOLD_RENEGOTIATION ? 2u : 1u) *
+		(SAMPLE_LIMIT + 8u * one_way_delay);
+	size_t line_position = 0;
+	size_t downstream_data_frames = 0;
+	size_t upstream_data_frames = 0;
+	size_t cp_prime_records = 0;
+	size_t last_cp_prime_boundary = 0;
+	size_t cp_prime_record_samples = 0;
+	size_t previous_cp_bit = 0;
+	size_t armed_clock = 0;
+	size_t e_clock = 0;
+	size_t ed_request_clock = 0;
+	uint32_t armed_samples = 0;
+	bool armed = false;
+	bool e_seen = false;
+	bool ed_request_seen = false;
+	bool ed_emitted = false;
+	bool ed_emitted_before_e = false;
+	size_t extra_records_sent = 0;
+	/* Each Rd/CP exchange is judged on its own; the initial one starts
+	 * with both halves already in training. */
+	bool seen_training = true;
+	bool seen_startup = true;
+	bool renegotiated = false;
+	uint8_t silence;
+
+	CHECK(one_way_delay <= ED_HOLD_MAX_ONE_WAY_DELAY &&
+	      line->cp_rows >= 1u && line->cp_rows <= V90_CP_MAX_CONSTELLATIONS,
+	      "line delay %zu or %u CP rows exceeds the fixture", one_way_delay,
+	      (unsigned int)line->cp_rows);
+	data_cp.kind = V90_CP_DATA;
+	data_cp.selected_rate_index = 1;
+	data_cp.acknowledges_peer = false;
+	data_cp.constellation_count = line->cp_rows;
+	for (uint8_t row = 1; row < line->cp_rows; ++row)
+		data_cp.transmit_constellations[row] =
+			data_cp.transmit_constellations[0];
+	for (size_t interval = 0; interval < V90_CP_FRAME_INTERVALS; ++interval)
+		data_cp.frame_constellation[interval] =
+			(uint8_t)(interval % line->cp_rows);
+	CHECK(v90_analog_path_init(
+		      &analog_path, &analog_handoff, &data_cp) ==
+		      V90_ANALOG_PATH_OK &&
+	      v90_digital_path_init(
+		      &digital_path, &digital_handoff,
+		      V90_JD_RATE_CAPABILITY_MASK,
+		      cp_receive->symbols.constellation) ==
+		      V90_DIGITAL_PATH_OK &&
+	      v90_digital_path_set_round_trip_delay(
+		      &digital_path, round_trip) == V90_DIGITAL_PATH_OK,
+	      "delayed paths did not start at the CPt/Ri boundary");
+	silence = g711_encode(digital_path.law, 0);
+	memset(upstream_line, silence, sizeof(upstream_line));
+	memset(downstream_line, silence, sizeof(downstream_line));
+
+	for (size_t clock = 0; clock < limit; ++clock) {
+		struct v34_received_mapping_frame upstream_frame;
+		struct v90_pcm_stream_frame downstream_frame;
+		uint8_t analog_octet = 0x5a;
+		uint8_t digital_octet = 0xa5;
+		uint8_t delayed;
+		enum v90_analog_path_result analog_result;
+		enum v90_digital_path_result digital_result;
+
+		/* A MultiTech sends one more complete CP-prime after our MP-prime
+		 * arrives, even when it arrived during the first. Hide the receipt
+		 * at the boundary where our analogue model would start E. */
+		bool hide_mp_prime =
+			extra_records_sent < extra_cp_prime_records &&
+			analog_path.upstream_stage == V90_ANALOG_PATH_UPSTREAM_CP &&
+			analog_path.data_parameters.acknowledges_peer &&
+			analog_path.peer_mp_prime_received &&
+			!analog_path.finishing_cp &&
+			v90_phase4_cp_line_tx_record_is_complete(
+				&analog_path.upstream.cp);
+
+		bool ed_armed = analog_path.ed_armed;
+
+		if (hide_mp_prime) {
+			analog_path.peer_mp_prime_received = false;
+			analog_path.ed_armed = false;
+		}
+		CHECK(v90_analog_path_transmit(
+			      &analog_path, source_upstream_frame,
+			      &upstream_source, &analog_octet) ==
+			      V90_ANALOG_PATH_OK,
+		      "delayed analogue transmit failed at clock %zu", clock);
+		if (hide_mp_prime) {
+			analog_path.peer_mp_prime_received = true;
+			analog_path.ed_armed = ed_armed;
+			extra_records_sent++;
+		}
+		if (analog_path.upstream_stage == V90_ANALOG_PATH_UPSTREAM_CP &&
+		    analog_path.data_parameters.acknowledges_peer) {
+			size_t bit = analog_path.upstream.cp.symbols.bit_index;
+
+			/* Records end at a wrap, the last one at E instead. */
+			if (cp_prime_records == 0) {
+				cp_prime_records = 1;
+				last_cp_prime_boundary = clock;
+			} else if (bit < previous_cp_bit) {
+				if (cp_prime_records == 1)
+					cp_prime_record_samples =
+						clock - last_cp_prime_boundary;
+				cp_prime_records++;
+			}
+			previous_cp_bit = bit;
+		}
+		delayed = analog_octet;
+		if (one_way_delay != 0) {
+			delayed = upstream_line[line_position];
+			upstream_line[line_position] = analog_octet;
+		}
+
+		if (probe == ED_HOLD_CLEARDOWN && armed) {
+			CHECK(v90_digital_path_start_cleardown(&digital_path) ==
+				      V90_DIGITAL_PATH_OK &&
+			      v90_digital_path_is_valid(&digital_path) &&
+			      digital_path.ed_hold_remaining_samples == 0u &&
+			      !digital_path.downstream.training.ed_requested,
+			      "cleardown did not cancel the wait for E");
+			for (size_t tail = 0; tail < ED_HOLD_CLEARDOWN_LIMIT; ++tail) {
+				digital_result = v90_digital_path_sample(
+					&digital_path, 0, source_downstream_frame,
+					&downstream_source, &digital_octet,
+					&upstream_frame);
+				if (digital_result == V90_DIGITAL_PATH_CLEARDOWN_COMPLETE)
+					return true;
+				CHECK(digital_result == V90_DIGITAL_PATH_OK &&
+				      digital_path.ed_hold_remaining_samples == 0u,
+				      "cleardown after the wait failed: %s",
+				      v90_digital_path_result_name(digital_result));
+			}
+			CHECK(false, "cleardown after the wait never completed");
+		}
+
+		struct v90_digital_path before = digital_path;
+
+		digital_result = v90_digital_path_sample(
+			&digital_path, decode_octet(digital_path.law, delayed),
+			source_downstream_frame, &downstream_source,
+			&digital_octet, &upstream_frame);
+		CHECK(digital_result == V90_DIGITAL_PATH_OK ||
+		      digital_result == V90_DIGITAL_PATH_UPSTREAM_FRAME ||
+		      (renegotiated &&
+		       digital_result == V90_DIGITAL_PATH_RATE_RENEGOTIATION),
+		      "delayed digital path failed at clock %zu: %s", clock,
+		      v90_digital_path_result_name(digital_result));
+		if (!armed && digital_path.ed_hold_remaining_samples != 0u) {
+			armed = true;
+			armed_clock = clock;
+			armed_samples = digital_path.ed_hold_remaining_samples;
+			CHECK(!digital_path.downstream.training.ed_requested,
+			      "the wait for E armed after Ed was requested");
+			{
+				struct v90_digital_path saved = digital_path;
+
+				CHECK(v90_digital_path_set_round_trip_delay(
+					      &digital_path, 1u) ==
+					      V90_DIGITAL_PATH_SEQUENCE_MISMATCH &&
+				      v90_digital_path_states_equal(
+					      &digital_path, &saved),
+				      "an armed wait accepted a new round trip");
+			}
+			{
+				struct v90_digital_path bad = digital_path;
+
+				bad.cleardown_requested = true;
+				CHECK(!v90_digital_path_is_valid(&bad),
+				      "an armed wait passed a cleardown");
+				bad = digital_path;
+				bad.downstream.training.ed_requested = true;
+				CHECK(!v90_digital_path_is_valid(&bad),
+				      "an armed wait passed a requested Ed");
+				/* The sample before: a valid CP-stage receiver. */
+				bad = before;
+				CHECK(v90_digital_path_is_valid(&bad) &&
+				      bad.upstream_stage == V90_DIGITAL_PATH_UPSTREAM_STARTUP &&
+				      bad.upstream.startup.stage == V90_UPSTREAM_RX_STAGE_CP,
+				      "the sample before arming was not in CP");
+				bad.ed_hold_remaining_samples = 1u;
+				CHECK(!v90_digital_path_is_valid(&bad),
+				      "a wait armed outside stage E passed");
+				bad = digital_path;
+				bad.ed_hold_expired = true;
+				CHECK(!v90_digital_path_is_valid(&bad),
+				      "an armed wait passed as already expired");
+			}
+			if (probe == ED_HOLD_SAME_SAMPLE) {
+				CHECK(trace != NULL && trace->armed_clock == clock &&
+				      trace->e_clock > clock + 1u,
+				      "same-sample probe lost its reference run");
+				digital_path.ed_hold_remaining_samples = (uint32_t)(
+					(long)(trace->e_clock - clock) + trace->tie_offset);
+			}
+		}
+		bool training = digital_path.downstream_stage ==
+			V90_DIGITAL_PATH_DOWNSTREAM_TRAINING;
+		bool startup = digital_path.upstream_stage ==
+			V90_DIGITAL_PATH_UPSTREAM_STARTUP;
+
+		seen_training = seen_training || training;
+		seen_startup = seen_startup || startup;
+		if (!ed_request_seen && seen_training &&
+		    (!training || digital_path.downstream.training.ed_requested)) {
+			ed_request_seen = true;
+			ed_request_clock = clock;
+		}
+		if (!e_seen && seen_startup &&
+		    (!startup ||
+		     digital_path.upstream.startup.stage == V90_UPSTREAM_RX_STAGE_B1)) {
+			e_seen = true;
+			e_clock = clock;
+			CHECK(digital_path.ed_hold_remaining_samples == 0u,
+			      "E left the wait armed");
+		}
+		if (!ed_emitted && seen_training &&
+		    (!training ||
+		     digital_path.downstream.training.stage == PCM_DOWNSTREAM_TX_ED)) {
+			ed_emitted = true;
+			ed_emitted_before_e = !e_seen;
+		}
+		/* Payload across a renegotiation is not this test's subject. */
+		if (digital_result == V90_DIGITAL_PATH_UPSTREAM_FRAME) {
+			CHECK(renegotiated || upstream_frame_matches(
+				      &upstream_frame, &upstream_source,
+				      upstream_data_frames),
+			      "delayed upstream data frame %zu changed",
+			      upstream_data_frames);
+			upstream_data_frames++;
+		}
+
+		delayed = digital_octet;
+		if (one_way_delay != 0) {
+			delayed = downstream_line[line_position];
+			downstream_line[line_position] = digital_octet;
+			line_position = (line_position + 1u) % one_way_delay;
+		}
+		memset(&downstream_frame, 0x5a, sizeof(downstream_frame));
+		analog_result = v90_analog_path_receive(
+			&analog_path, delayed, &downstream_frame);
+		CHECK(analog_result == V90_ANALOG_PATH_OK ||
+		      analog_result == V90_ANALOG_PATH_DOWNSTREAM_FRAME ||
+		      (renegotiated &&
+		       analog_result == V90_ANALOG_PATH_RATE_RENEGOTIATION),
+		      "delayed analogue receive failed at clock %zu: %s", clock,
+		      v90_analog_path_result_name(analog_result));
+		if (analog_result == V90_ANALOG_PATH_DOWNSTREAM_FRAME) {
+			CHECK(renegotiated || downstream_frame_matches(
+				      &downstream_frame, &downstream_source,
+				      downstream_data_frames),
+			      "delayed downstream data frame %zu changed",
+			      downstream_data_frames);
+			downstream_data_frames++;
+		}
+		if (v90_analog_path_is_online(&analog_path) &&
+		    v90_digital_path_is_online(&digital_path) &&
+		    !digital_path.rate_renegotiation_active &&
+		    !analog_path.rate_renegotiation_active &&
+		    downstream_data_frames >= DATA_FRAMES_TO_RECEIVE &&
+		    upstream_data_frames >= UPSTREAM_FRAMES_TO_RECEIVE) {
+			if (probe != ED_HOLD_RENEGOTIATION || renegotiated)
+				break;
+			CHECK(e_seen && ed_emitted && !ed_emitted_before_e &&
+			      cp_prime_records == extra_cp_prime_records + 1u &&
+			      v34_data_receiver_b1_is_qualified(
+				      &digital_path.upstream.data.decisions
+					       .data_receiver.data_receiver),
+			      "the initial exchange before renegotiation failed");
+			CHECK(v90_digital_path_start_rate_renegotiation(
+				      &digital_path) == V90_DIGITAL_PATH_OK,
+			      "rate renegotiation did not start");
+			renegotiated = true;
+			seen_training = false;
+			seen_startup = false;
+			armed = e_seen = ed_request_seen = false;
+			ed_emitted = ed_emitted_before_e = false;
+			cp_prime_records = extra_records_sent = 0;
+			previous_cp_bit = 0;
+			cp_prime_record_samples = 0;
+			downstream_data_frames = upstream_data_frames = 0;
+		}
+	}
+
+	CHECK(probe != ED_HOLD_CLEARDOWN, "the wait for E was never armed");
+	CHECK(extra_records_sent == extra_cp_prime_records &&
+	      cp_prime_records == extra_cp_prime_records + 1u,
+	      "the peer sent %zu CP-prime records, expected %zu",
+	      cp_prime_records, extra_cp_prime_records + 1u);
+	CHECK(probe != ED_HOLD_RENEGOTIATION || renegotiated,
+	      "the pair never reached the renegotiation");
+	CHECK((probe != ED_HOLD_DELAYED_LINE &&
+	       probe != ED_HOLD_RENEGOTIATION) ||
+	      (e_seen && ed_emitted && !ed_emitted_before_e),
+	      "Ed preceded the peer's E: delay=%zu CP-prime records=%zu "
+	      "request=%zu E=%zu", one_way_delay, cp_prime_records,
+	      ed_request_clock, e_clock);
+	CHECK(armed && e_seen && ed_request_seen && ed_emitted &&
+	      v34_data_receiver_b1_is_qualified(
+		      &digital_path.upstream.data.decisions.data_receiver
+			       .data_receiver) &&
+	      v90_analog_path_is_online(&analog_path) &&
+	      v90_digital_path_is_online(&digital_path) &&
+	      analog_path.downstream.data.b1d_frames == V90_PHASE4_B1D_FRAMES &&
+	      analog_path.downstream.data.b1d_bit_errors == 0 &&
+	      downstream_data_frames >= DATA_FRAMES_TO_RECEIVE &&
+	      upstream_data_frames >= UPSTREAM_FRAMES_TO_RECEIVE,
+	      "delayed pair stopped: delay=%zu probe=%d armed=%d E=%d Ed=%d/%d "
+	      "online=%d/%d data=%zu/%zu B1d errors=%u",
+	      one_way_delay, (int)probe, armed, e_seen, ed_request_seen,
+	      ed_emitted, v90_analog_path_is_online(&analog_path),
+	      v90_digital_path_is_online(&digital_path),
+	      downstream_data_frames, upstream_data_frames,
+	      (unsigned int)analog_path.downstream.data.b1d_bit_errors);
+	CHECK(armed_samples > (uint32_t)round_trip +
+			      V90_DIGITAL_PATH_ED_HOLD_ALLOWANCE_SAMPLES,
+	      "the wait for E omitted its CP-prime record");
+	switch (probe) {
+	case ED_HOLD_DELAYED_LINE:
+		CHECK(!ed_emitted_before_e && ed_request_clock == e_clock &&
+		      !digital_path.ed_hold_expired,
+		      "Ed preceded the peer's E: delay=%zu request=%zu E=%zu",
+		      one_way_delay, ed_request_clock, e_clock);
+		/* The wait's CP term is whole records of the measured length. */
+		if (cp_prime_record_samples != 0) {
+			uint32_t term = (armed_samples - round_trip -
+					 V90_DIGITAL_PATH_ED_HOLD_ALLOWANCE_SAMPLES) /
+					V90_DIGITAL_PATH_ED_HOLD_CP_RECORDS;
+
+			CHECK(term + 3u >= cp_prime_record_samples &&
+			      term <= cp_prime_record_samples + 3u,
+			      "the wait's CP record %u is not the measured %zu",
+			      (unsigned int)term, cp_prime_record_samples);
+		}
+		if (trace != NULL) {
+			trace->armed_clock = armed_clock;
+			trace->e_clock = e_clock;
+		}
+		fprintf(stderr, "  delay %zu, %u rows: CP-prime records %zu "
+			"(%zu samples), wait %u, E after %zu\n", one_way_delay,
+			(unsigned int)line->cp_rows, cp_prime_records,
+			cp_prime_record_samples, (unsigned int)armed_samples,
+			e_clock - armed_clock);
+		break;
+	case ED_HOLD_EXPIRY:
+		CHECK(ed_request_clock == armed_clock + armed_samples &&
+		      e_clock > ed_request_clock && ed_emitted_before_e &&
+		      digital_path.ed_hold_expired,
+		      "the bound did not expire on time: armed=%zu wait=%u "
+		      "request=%zu E=%zu", armed_clock, (unsigned int)armed_samples,
+		      ed_request_clock, e_clock);
+		break;
+	case ED_HOLD_SAME_SAMPLE:
+		CHECK(e_clock == trace->e_clock &&
+		      ed_request_clock == (trace->tie_offset < 0 ?
+				e_clock - 1u : e_clock) &&
+		      digital_path.ed_hold_expired == (trace->tie_offset < 0),
+		      "expiry %+d from E: request=%zu E=%zu expired=%d",
+		      trace->tie_offset, ed_request_clock, e_clock,
+		      digital_path.ed_hold_expired);
+		break;
+	case ED_HOLD_CLEARDOWN:
+		break;
+	case ED_HOLD_RENEGOTIATION:
+		CHECK(ed_request_clock == e_clock && !digital_path.ed_hold_expired,
+		      "renegotiation Ed preceded E: request=%zu E=%zu",
+		      ed_request_clock, e_clock);
+		fprintf(stderr, "  renegotiation, delay %zu: CP-prime records %zu, "
+			"wait %u, E after %zu\n", one_way_delay, cp_prime_records,
+			(unsigned int)armed_samples, e_clock - armed_clock);
+		break;
+	}
+	return cp_prime_records > 0;
+}
+
+static bool verify_ed_hold(
+	const struct v90_phase4_cp_line_tx *cp_transmit,
+	const struct v90_phase4_cp_line_rx *cp_receive,
+	const struct v90_phase4_digital_transmit_handoff *digital,
+	const struct v90_phase4_analog_receive_handoff *analog,
+	const struct v90_cp_parameters *training, bool all_probes)
+{
+	/* One or two extra records model our MP-prime landing before or just
+	 * after a CP-prime boundary; six rows is the MultiTech's frame. */
+	static const struct ed_hold_line lines[] = {
+		{ 0, 1, 1 }, { 240, 1, 1 }, { 480, 2, 1 },
+		{ 0, 2, 6 }, { 480, 1, 6 },
+	};
+	static const struct ed_hold_line reference = { 0, 0, 1 };
+	static const struct ed_hold_line expiry = { 240, 8, 1 };
+	static const struct ed_hold_line cleardown = { 240, 1, 1 };
+	static const struct ed_hold_line renegotiation = { 240, 1, 1 };
+	struct ed_hold_trace trace = { 0 };
+
+	for (size_t i = 0; i < sizeof lines / sizeof *lines; ++i)
+		CHECK(verify_ed_hold_exchange(
+			      cp_transmit, cp_receive, digital, analog, training,
+			      &lines[i], ED_HOLD_DELAYED_LINE, NULL),
+		      "delay %zu, %u rows: Ed did not wait for E",
+		      lines[i].one_way_delay, (unsigned int)lines[i].cp_rows);
+	if (!all_probes)
+		return true;
+	CHECK(verify_ed_hold_exchange(
+		      cp_transmit, cp_receive, digital, analog, training,
+		      &reference, ED_HOLD_DELAYED_LINE, &trace),
+	      "the tie reference run failed");
+	for (int offset = -1; offset <= 1; ++offset) {
+		trace.tie_offset = offset;
+		CHECK(verify_ed_hold_exchange(
+			      cp_transmit, cp_receive, digital, analog, training,
+			      &reference, ED_HOLD_SAME_SAMPLE, &trace),
+		      "expiry %+d samples from E failed", offset);
+	}
+	CHECK(verify_ed_hold_exchange(
+		      cp_transmit, cp_receive, digital, analog, training,
+		      &renegotiation, ED_HOLD_RENEGOTIATION, NULL) &&
+	      verify_ed_hold_exchange(
+		      cp_transmit, cp_receive, digital, analog, training,
+		      &expiry, ED_HOLD_EXPIRY, NULL) &&
+	      verify_ed_hold_exchange(
+		      cp_transmit, cp_receive, digital, analog, training,
+		      &cleardown, ED_HOLD_CLEARDOWN, NULL),
+	      "the wait for E broke its fallback or cancellation");
+	return true;
+}
+
 static bool run_exchange(
-	enum g711_law law, enum v34_constellation_size constellation)
+	enum g711_law law, enum v34_constellation_size constellation,
+	bool all_ed_hold_probes)
 {
 	struct v90_jd_parameters jd = jd_parameters(constellation);
 	struct v90_cp_parameters training = training_parameters(law);
@@ -857,14 +1349,18 @@ static bool run_exchange(
 		      &digital_transmit, &analog_receive, &training,
 		      UINT32_C(2), true, false, false),
 	      "paired owners disagreed through downstream data");
+	CHECK(verify_ed_hold(
+		      &analog_transmit, &digital_receive, &digital_transmit,
+		      &analog_receive, &training, all_ed_hold_probes),
+	      "the initial Ed did not wait for the peer's E");
 	return true;
 }
 
 static bool test_paired_exchange(void)
 {
-	CHECK(run_exchange(G711_LAW_PCMU, V34_CONSTELLATION_4_POINT),
+	CHECK(run_exchange(G711_LAW_PCMU, V34_CONSTELLATION_4_POINT, true),
 	      "PCMU four-point paired exchange failed");
-	CHECK(run_exchange(G711_LAW_PCMA, V34_CONSTELLATION_16_POINT),
+	CHECK(run_exchange(G711_LAW_PCMA, V34_CONSTELLATION_16_POINT, false),
 	      "PCMA sixteen-point paired exchange failed");
 	return true;
 }
@@ -935,6 +1431,11 @@ static bool test_path_contracts(void)
 	      v90_digital_path_sample(
 		      NULL, 0, NULL, NULL, &octet, &received) ==
 		      V90_DIGITAL_PATH_INVALID_ARGUMENT &&
+	      v90_digital_path_set_round_trip_delay(NULL, 0) ==
+		      V90_DIGITAL_PATH_INVALID_ARGUMENT &&
+	      v90_digital_path_set_round_trip_delay(&path, 0) ==
+		      V90_DIGITAL_PATH_INVALID_ARGUMENT &&
+	      memcmp(&path, &saved, sizeof(path)) == 0 &&
 	      octet == 0x5a &&
 	      memcmp(&received, &saved_received, sizeof(received)) == 0 &&
 	      !v90_digital_path_is_valid(NULL) &&

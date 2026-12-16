@@ -1056,6 +1056,15 @@ static bool prepare_b1_echo(struct v90_datapump *datapump, uint8_t wire,
 	return false;
 }
 
+/* The last Ed went without the peer's E (v90_digital_path.h). */
+static bool ed_hold_expired(const struct v90_datapump *datapump)
+{
+	return datapump->role == V90_DIGITAL_MODEM &&
+	       datapump->call.stage == PCM_CALL_DATA_PATH &&
+	       pcm_call_uses_conventional_upstream(&datapump->call) &&
+	       datapump->call.state.data_path.digital.ed_hold_expired;
+}
+
 static bool process_octet(
 	struct v90_datapump *datapump, uint8_t received,
 	int16_t received_sample, int16_t host_sample, bool received_available,
@@ -1117,10 +1126,15 @@ static bool process_octet(
 			.accept = accept_b1_echo,
 			.context = &acceptance,
 		};
+		bool hold_expired = ed_hold_expired(datapump);
+
 		result = pcm_call_data_octet_alternate_owned(
 			&datapump->call, received, received_sample, host_sample, received_available, &sources,
 			alternate_ready ? &alternate : NULL, transmitted, &event);
 		*echo_retimed = acceptance.retimed;
+		if (!hold_expired && ed_hold_expired(datapump))
+			modem_diag(datapump->dp.modem, "ed-hold expired: Ed requested without the peer's E rtd=%u",
+				(unsigned)datapump->call.state.data_path.digital.round_trip_delay_samples);
 	} else {
 		struct pcm_call_observation observation;
 
