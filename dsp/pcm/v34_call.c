@@ -475,6 +475,27 @@ bool v34_call_is_online(const struct v34_call *call)
 	       v34_phase4_exchange_is_online(&call->state.phase4);
 }
 
+bool v34_call_get_b1_report(
+	const struct v34_call *call, struct v34_b1_report *report)
+{
+	return v34_call_is_online(call) &&
+	       call->state.phase4.receive.stage == V34_PHASE34_RECEIVER_DATA &&
+	       v34_data_receiver_b1_report(
+		       &call->state.phase4.receive.semantic.data.data_receiver
+				.data_receiver,
+		       report);
+}
+
+uint32_t v34_call_get_failed_b1(
+	const struct v34_call *call, struct v34_b1_report *report)
+{
+	if (call == NULL || call->failed_b1_count == 0u)
+		return 0u;
+	if (report != NULL)
+		*report = call->failed_b1;
+	return call->failed_b1_count;
+}
+
 bool v34_call_get_data_startup(
 	const struct v34_call *call, struct v34_data_startup *startup)
 {
@@ -1079,8 +1100,11 @@ enum v34_call_result v34_call_sample(
 			const struct v34_data_receiver *b1 = &call->state.phase4.receive
 				.semantic.data.data_receiver.data_receiver;
 
-			if (!v34_data_receiver_b1_is_qualified(b1))
+			if (!v34_data_receiver_b1_is_qualified(b1)) {
 				retrain_requested = true;
+				if (v34_data_receiver_b1_report(b1, &call->failed_b1))
+					call->failed_b1_count++;
+			}
 		}
 		if (result == V34_CALL_OK &&
 		    phase4_e_has_timed_out(call, emitted.events.phase4))

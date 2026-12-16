@@ -20,6 +20,8 @@
 #include "test.h"
 
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -517,6 +519,39 @@ static bool qc_adapter_step(struct modem *modem, enum g711_law law,
 	return true;
 }
 
+/* Field diagnostics: keep the B1 lines so tests can count them. */
+enum { B1_LINES = 8, B1_LINE_TEXT = 96 };
+static char b1_lines[B1_LINES][B1_LINE_TEXT];
+static unsigned b1_line_count;
+
+void modem_diag(struct modem *modem, const char *format, ...)
+{
+	char text[B1_LINE_TEXT] = { 0 };
+	va_list args;
+
+	(void)modem;
+	va_start(args, format);
+	vsnprintf(text, sizeof(text), format, args);
+	va_end(args);
+	if (strncmp(text, "b1 ", 3) != 0)
+		return;
+	if (getenv("B1_LINES_DUMP") != NULL)
+		fprintf(stderr, "diag: %s\n", text);
+	if (b1_line_count < B1_LINES)
+		memcpy(b1_lines[b1_line_count], text, sizeof(text));
+	b1_line_count++;
+}
+
+static unsigned b1_lines_matching(const char *needle)
+{
+	unsigned matches = 0;
+
+	for (unsigned index = 0; index < b1_line_count && index < B1_LINES; ++index)
+		if (strstr(b1_lines[index], needle) != NULL)
+			matches++;
+	return matches;
+}
+
 static bool check_qc_adapter(enum g711_law law, bool digital_caller, bool pcm_upstream,
 	bool decline, unsigned block)
 {
@@ -547,6 +582,7 @@ static bool check_qc_adapter(enum g711_law law, bool digital_caller, bool pcm_up
 		CHECK(m->dp != NULL, "QC V.8 owner creation failed");
 		memset(channel[side], encode(law, 0), sizeof(channel[side]));
 	}
+	b1_line_count = 0;
 	for (unsigned clock = 0; clock < 30u * MODEM_RATE; clock += block) {
 		for (unsigned side = 0; side < 2; ++side) {
 			int status;
@@ -576,6 +612,11 @@ static bool check_qc_adapter(enum g711_law law, bool digital_caller, bool pcm_up
 		      (unsigned long long)bits[side].received_bits, bits[side].mismatch, modems[side].dsp_info.startup);
 		CHECK(modems[side].dp->op->delete(modems[side].dp) == 0, "QC owner deletion failed");
 	}
+	/* Only the digital modem's conventional upstream has a B1 to report. */
+	CHECK(b1_line_count == (pcm_upstream ? 0u : 1u) &&
+	      b1_lines_matching("qualified=yes") == b1_line_count,
+	      "QC B1 lines: law %u caller %u pcm %u decline %u lines %u",
+	      law, digital_caller, pcm_upstream, decline, b1_line_count);
 	return true;
 }
 
@@ -1397,11 +1438,55 @@ static bool test_weak_echo_delay_recovery(void)
 	return check_weak_echo_delay_recovery(true);
 }
 
+static bool test_b1_note_latch(void)
+{
+	struct v34_b1_note note = { 0 };
+	struct v34_b1_report good = { .bits = 960, .errors = 52, .head_bits = 83,
+		.head_errors = 52, .qualified = true };
+	struct v34_b1_report bad = { .bits = 384, .errors = 60, .head_bits = 55,
+		.head_errors = 40, .qualified = false };
+
+	b1_line_count = 0;
+	v34_datapump_note_b1(NULL, &note, false, NULL, 0u, NULL);
+	CHECK(b1_line_count == 0u, "absent B1 logged");
+	v34_datapump_note_b1(NULL, &note, true, &good, 0u, NULL);
+	v34_datapump_note_b1(NULL, &note, true, &good, 0u, NULL);
+	CHECK(b1_line_count == 1u &&
+	      strcmp(b1_lines[0], "b1 errors=52/960 head=52/83 rest=0/877 qualified=yes") == 0,
+	      "readable B1 not logged once: %u '%s'", b1_line_count, b1_lines[0]);
+	/* A retrain hides the report; the next B1 logs again. */
+	v34_datapump_note_b1(NULL, &note, false, NULL, 0u, NULL);
+	v34_datapump_note_b1(NULL, &note, true, &good, 0u, NULL);
+	CHECK(b1_line_count == 2u, "B1 after a retrain was not logged");
+	/* A failed B1 already logged while readable is not logged twice. */
+	v34_datapump_note_b1(NULL, &note, false, NULL, 1u, &bad);
+	CHECK(b1_line_count == 2u, "readable failed B1 logged twice");
+	/* A failed B1 never readable is logged from the call's copy, once. */
+	v34_datapump_note_b1(NULL, &note, false, NULL, 2u, &bad);
+	v34_datapump_note_b1(NULL, &note, false, NULL, 2u, &bad);
+	CHECK(b1_line_count == 3u &&
+	      strcmp(b1_lines[2], "b1 errors=60/384 head=40/55 rest=20/329 qualified=no") == 0,
+	      "failed B1 not logged once: %u '%s'", b1_line_count, b1_lines[2]);
+	/* A new call object restarts its count at zero: nothing to log. */
+	v34_datapump_note_b1(NULL, &note, false, NULL, 0u, NULL);
+	v34_datapump_note_b1(NULL, &note, false, NULL, 1u, &bad);
+	CHECK(b1_line_count == 4u && note.failures_seen == 1u,
+	      "restarted failure count was mishandled: %u", b1_line_count);
+	return true;
+}
+
 static bool test_corrupted_upstream_b1_recovery(void)
 {
 	/* The short downshift's corrupted B1 requires full training before a
 	 * new host-data epoch. Keep the ordinary timing monitor enabled. */
-	return check_weak_echo_delay_recovery(false);
+	b1_line_count = 0;
+	CHECK(check_weak_echo_delay_recovery(false), "corrupted B1 did not recover");
+	/* The failed B1 is logged although its retrain hides the receiver. */
+	CHECK(b1_lines_matching("qualified=no") >= 1u &&
+	      b1_lines_matching("qualified=yes") >= 1u,
+	      "corrupted B1 lines: %u total, %u failed", b1_line_count,
+	      b1_lines_matching("qualified=no"));
+	return true;
 }
 
 static bool run_pair_with_input_contract(
@@ -2461,6 +2546,7 @@ int main(void)
 		{ "automatic upstream quality recovery", test_upstream_quality_recovery },
 		{ "automatic upstream quality downshift", test_upstream_quality_downshift },
 		{ "corrupted upstream B1 recovery", test_corrupted_upstream_b1_recovery },
+		{ "B1 note latch", test_b1_note_latch },
 		{ "weak echo delay recovery", test_weak_echo_delay_recovery },
 		{ "long-delay upstream channel",
 		  test_delayed_upstream_channel },

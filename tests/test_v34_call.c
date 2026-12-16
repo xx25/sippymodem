@@ -549,6 +549,20 @@ static bool run_pair_until_frames(
 			      caller->call.phase4_e_remaining_samples == 0u &&
 			      answerer->call.phase4_e_remaining_samples == 0u,
 			      "online data retained a startup deadline");
+			for (int side = 0; side < 2; ++side) {
+				const struct v34_call *call = side ? &answerer->call : &caller->call;
+				struct v34_b1_report report;
+				bool reported = v34_call_get_b1_report(call, &report);
+
+				CHECK(!v34_call_get_b1_report(call, NULL) &&
+				      reported == (call->state.phase4.receive.stage ==
+						   V34_PHASE34_RECEIVER_DATA) &&
+				      (!reported ||
+				       (report.bits != 0u && report.qualified &&
+					report.head_errors <= report.errors &&
+					report.head_bits <= report.bits)),
+				      "online call reported no completed B1: side %d", side);
+			}
 			return true;
 		}
 	}
@@ -1219,6 +1233,18 @@ static bool check_startup_retrain(
 			       (observation->events.phase4 & V34_PHASE4_EXCHANGE_EVENT_MAPPING_FRAME_RECEIVED) == 0),
 			      "corrupt B1 published online data role=%u law=%u", role, pcma);
 			requested = local->call.stage == V34_CALL_RETRAIN_SILENCE;
+			if (requested) {
+				struct v34_b1_report failed = { 0 };
+
+				CHECK(v34_call_get_failed_b1(&local->call, &failed) == 1u &&
+				      !failed.qualified && failed.bits != 0u &&
+				      8u * failed.errors > failed.bits &&
+				      failed.head_errors <= failed.errors &&
+				      v34_call_get_failed_b1(&peer->call, NULL) == 0u &&
+				      !v34_call_get_b1_report(&local->call, &failed),
+				      "failed B1 was not kept for diagnostics role=%u law=%u "
+				      "errors=%u/%u", role, pcma, failed.errors, failed.bits);
+			}
 		} else if (!corrupt_b1 && !requested && v34_call_is_online(&local->call)) {
 			CHECK(role != V34_CALLING_STATION || !v34_call_is_online(&answerer.call),
 			      "early-retrain fixture missed the B1 overlap");
@@ -1242,6 +1268,11 @@ static bool check_startup_retrain(
 	CHECK(verifying && caller.mapping_frames_received >= 4u && answerer.mapping_frames_received >= 4u,
 	      "startup retrain did not recover role=%u law=%u corrupt=%u requested=%u caller=%u answerer=%u",
 	      role, pcma, corrupt_b1, requested, caller_retrained, answerer_retrained);
+	CHECK(v34_call_get_failed_b1(&local->call, NULL) == (corrupt_b1 ? 1u : 0u) &&
+	      v34_call_get_failed_b1(&peer->call, NULL) == 0u &&
+	      v34_call_get_failed_b1(NULL, NULL) == 0u,
+	      "failed B1 count changed after recovery role=%u law=%u corrupt=%u",
+	      role, pcma, corrupt_b1);
 	return true;
 }
 

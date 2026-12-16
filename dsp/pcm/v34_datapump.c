@@ -221,6 +221,7 @@ struct v34_datapump {
 	bool caller;
 	bool retrain_carrier_acquired;
 	bool pcm_retrain_pending;
+	struct v34_b1_note b1_note;
 };
 
 static struct dp *create_v34(
@@ -1569,6 +1570,15 @@ static int process_v34(
 			(uint32_t)(unsigned int)count,
 			V34_CARRIER_LOSS_SAMPLES);
 	}
+	/* Before any owner change: a failed B1 dies with this call. */
+	{
+		struct v34_b1_report b1, failed;
+		bool available = v34_call_get_b1_report(&datapump->call, &b1);
+		uint32_t failures = v34_call_get_failed_b1(&datapump->call, &failed);
+
+		v34_datapump_note_b1(dp->modem, &datapump->b1_note, available, &b1,
+			failures, &failed);
+	}
 	if (datapump->pcm_restart != NULL &&
 	    datapump->call.stage == V34_CALL_RETRAIN_SILENCE) {
 		/* The first media block already consumed part of the shared 70 ms
@@ -1586,6 +1596,36 @@ static int process_v34(
 		return DPSTAT_ERROR;
 	}
 	return DPSTAT_OK;
+}
+
+static void log_b1(struct modem *modem, const struct v34_b1_report *report)
+{
+	modem_diag(modem, "b1 errors=%u/%u head=%u/%u rest=%u/%u qualified=%s",
+		(unsigned)report->errors, (unsigned)report->bits,
+		(unsigned)report->head_errors, (unsigned)report->head_bits,
+		(unsigned)(report->errors - report->head_errors),
+		(unsigned)(report->bits - report->head_bits),
+		report->qualified ? "yes" : "no");
+}
+
+void v34_datapump_note_b1(struct modem *modem, struct v34_b1_note *note,
+	bool available, const struct v34_b1_report *report,
+	uint32_t failures, const struct v34_b1_report *failed)
+{
+	if (failures != note->failures_seen) {
+		note->failures_seen = failures;
+		/* Already logged if it was readable for a block before its retrain. */
+		if (failures != 0u && !note->reported)
+			log_b1(modem, failed);
+	}
+	if (!available) {
+		note->reported = false;
+		return;
+	}
+	if (note->reported)
+		return;
+	note->reported = true;
+	log_b1(modem, report);
 }
 
 const struct dp_operations *v34_datapump_operations(enum DP_ID id)

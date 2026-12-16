@@ -16,7 +16,23 @@ struct v34_data_receiver {
 	/* Retained after B1 for call recording and receiver diagnostics. */
 	uint16_t b1_received_bits;
 	uint16_t b1_error_bits;
+	/* The head is B1's whole first mapping frame plus the next 23 primary
+	 * bits: the descrambler's memory carries the first frame's decisions that
+	 * far (auxiliary bits bypass it). Peers that do not reset all transmitter
+	 * state before B1 err only here. Zero until the first B1 frame. */
+	uint16_t b1_head_bits;
+	uint16_t b1_head_error_bits;
+	uint8_t b1_head_spill_bits;
 	bool b1_active;
+};
+
+/* Counters of one completed B1, for diagnostics only. */
+struct v34_b1_report {
+	uint16_t bits;
+	uint16_t errors;
+	uint16_t head_bits;
+	uint16_t head_errors;
+	bool qualified;
 };
 
 /* Begin at the first mapping frame of the peer's B1 data frame. The data-mode
@@ -36,6 +52,10 @@ bool v34_data_receiver_is_receiving_b1(
  * acquisition tail without walking its decoder graph again. */
 bool v34_data_receiver_b1_is_qualified(
 	const struct v34_data_receiver *receiver);
+/* Report a validated receiver's completed B1; false while B1 is incomplete. */
+bool v34_data_receiver_b1_report(
+	const struct v34_data_receiver *receiver,
+	struct v34_b1_report *report);
 
 /* Receive one exact decided mapping frame. B1 results expose the known all-one
  * payload while counting non-one decisions without changing the physical

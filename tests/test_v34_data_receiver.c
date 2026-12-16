@@ -26,6 +26,9 @@ static const struct configuration CONFIGURATIONS[] = {
 	  V34_CALLING_STATION },
 	{ V34_SYMBOL_RATE_3429, 14, false, true,
 	  V34_ANSWERING_STATION },
+	/* Short frames: the 23-bit head spill crosses several auxiliary frames. */
+	{ V34_SYMBOL_RATE_2400, 1, true, false,
+	  V34_CALLING_STATION },
 };
 
 struct fixture {
@@ -494,6 +497,143 @@ static bool test_disjoint_receive_regions(void)
 	return true;
 }
 
+/* Zero B1 primary bits at chosen primary-bit offsets (auxiliary bits do not
+ * count) and, when asked, every auxiliary bit. The scrambler pair turns each
+ * into exactly one error. */
+static bool transmit_b1_with_zeros(
+	struct fixture *fixture, uint16_t first_primary,
+	const uint16_t *zeros, size_t zero_count, bool zero_auxiliary,
+	struct packet *packet)
+{
+	if (!prepare_packet(fixture, packet))
+		return false;
+	memset(packet->primary, 1, packet->frame.primary_bits);
+	packet->auxiliary = zero_auxiliary ? 0u : 1u;
+	for (size_t index = 0; index < zero_count; ++index)
+		if (zeros[index] >= first_primary &&
+		    zeros[index] - first_primary < packet->frame.primary_bits)
+			packet->primary[zeros[index] - first_primary] = 0u;
+	return transmit_packet(fixture, packet);
+}
+
+static bool test_b1_head_report(void)
+{
+	struct v34_b1_report report = { 0 };
+
+	CHECK(!v34_data_receiver_b1_report(NULL, &report),
+	      "absent receiver reported B1");
+	for (size_t index = 0; index < ARRAY_LENGTH(CONFIGURATIONS); ++index) {
+		struct fixture fixture;
+		struct packet packet;
+		struct v34_received_mapping_frame received;
+		uint16_t primary_seen = 0u, first_primary = 0u, first_bits = 0u;
+		uint16_t total_primary = 0u, zeros[5];
+		unsigned frames = 0u, auxiliary_frames = 0u;
+		bool first_auxiliary = false;
+
+		CHECK(initialize_fixture(&fixture, &CONFIGURATIONS[index]),
+		      "head report fixture did not initialize");
+		CHECK(!v34_data_receiver_b1_report(&fixture.receiver, &report) &&
+		      fixture.receiver.b1_head_bits == 0u,
+		      "B1 reported before its first frame");
+		{
+			struct v34_frame_schedule preview = fixture.transmit_schedule;
+			struct v34_mapping_frame frame;
+
+			for (unsigned m = 0; m < fixture.geometry.mapping_frames_per_data_frame; ++m) {
+				CHECK(v34_frame_schedule_prepare_mapping_frame(&preview) ==
+					      V34_FRAME_SCHEDULE_OK &&
+				      v34_frame_schedule_next(&preview, &frame) ==
+					      V34_FRAME_SCHEDULE_OK,
+				      "B1 frame did not preview");
+				if (m == 0u) {
+					first_primary = frame.primary_bits;
+					first_bits = frame.data_bits;
+					first_auxiliary = frame.carries_auxiliary_bit;
+				}
+				total_primary = (uint16_t)(total_primary + frame.primary_bits);
+				auxiliary_frames += frame.carries_auxiliary_bit ? 1u : 0u;
+			}
+		}
+		zeros[0] = 0u;
+		zeros[1] = (uint16_t)(first_primary - 1u);
+		zeros[2] = (uint16_t)(first_primary + V34_SCRAMBLER_BITS - 1u);
+		zeros[3] = (uint16_t)(first_primary + V34_SCRAMBLER_BITS);
+		zeros[4] = (uint16_t)(total_primary - 1u);
+		CHECK(zeros[3] < zeros[4], "B1 too short for the head test");
+		while (fixture.receiver.b1_active) {
+			CHECK(transmit_b1_with_zeros(&fixture, primary_seen, zeros,
+				      ARRAY_LENGTH(zeros), true, &packet),
+			      "head report B1 did not transmit");
+			enum v34_data_receive_result result =
+				v34_data_receiver_receive_mapping_frame(
+					&fixture.receiver, packet.decided, &received);
+			CHECK(result == V34_DATA_RECEIVE_B1_IN_PROGRESS ||
+			      result == V34_DATA_RECEIVE_B1_COMPLETE,
+			      "head report B1 did not decode");
+			primary_seen = (uint16_t)(primary_seen + packet.frame.primary_bits);
+			if (++frames == 1u)
+				CHECK(fixture.receiver.b1_head_bits == first_bits &&
+				      fixture.receiver.b1_head_error_bits ==
+					      2u + (first_auxiliary ? 1u : 0u) &&
+				      !v34_data_receiver_b1_report(&fixture.receiver, &report),
+				      "first B1 frame head was not set or B1 reported early");
+		}
+		CHECK(v34_data_receiver_b1_report(&fixture.receiver, &report) &&
+		      report.bits == fixture.geometry.data_bits_per_frame &&
+		      report.errors == 5u + auxiliary_frames &&
+		      report.head_errors == 3u + (first_auxiliary ? 1u : 0u) &&
+		      report.head_bits == first_bits + V34_SCRAMBLER_BITS &&
+		      report.qualified == (8u * report.errors <= report.bits),
+		      "B1 head report was wrong: config=%zu errors=%u head=%u/%u bits=%u aux=%u",
+		      index, report.errors, report.head_errors, report.head_bits,
+		      report.bits, auxiliary_frames);
+		CHECK(!v34_data_receiver_b1_report(&fixture.receiver, NULL),
+		      "B1 reported into an absent destination");
+		{
+			struct v34_data_receiver bad = fixture.receiver;
+
+			bad.b1_head_error_bits = (uint16_t)(bad.b1_error_bits + 1u);
+			CHECK(!v34_data_receiver_is_valid(&bad) &&
+			      !v34_data_receiver_b1_report(&bad, &report),
+			      "head errors above all errors were accepted");
+			bad = fixture.receiver;
+			bad.b1_head_bits = (uint16_t)(bad.b1_head_error_bits - 1u);
+			bad.b1_head_spill_bits = 0u;
+			CHECK(!v34_data_receiver_is_valid(&bad),
+			      "head errors above head bits were accepted");
+			bad = fixture.receiver;
+			bad.b1_head_bits = (uint16_t)(V34_SCRAMBLER_BITS - 1u);
+			bad.b1_head_error_bits = 0u;
+			bad.b1_head_spill_bits = V34_SCRAMBLER_BITS;
+			CHECK(!v34_data_receiver_is_valid(&bad),
+			      "a head spill above the head was accepted");
+			bad = fixture.receiver;
+			bad.b1_head_error_bits = 0u;
+			bad.b1_head_bits = (uint16_t)(bad.b1_received_bits -
+						      bad.b1_error_bits + 1u);
+			bad.b1_head_spill_bits = 0u;
+			CHECK(!v34_data_receiver_is_valid(&bad),
+			      "rest errors above rest bits were accepted");
+			bad = fixture.receiver;
+			bad.b1_head_bits = 0u;
+			bad.b1_head_error_bits = 0u;
+			bad.b1_head_spill_bits = 0u;
+			CHECK(!v34_data_receiver_is_valid(&bad),
+			      "a received B1 without a head was accepted");
+			bad = fixture.receiver;
+			bad.b1_head_spill_bits = V34_SCRAMBLER_BITS + 1u;
+			CHECK(!v34_data_receiver_is_valid(&bad),
+			      "a head spill beyond the scrambler memory was accepted");
+			bad = fixture.receiver;
+			bad.b1_head_bits = (uint16_t)(bad.b1_received_bits + 1u);
+			CHECK(!v34_data_receiver_is_valid(&bad),
+			      "a head longer than B1 was accepted");
+		}
+	}
+	return true;
+}
+
 static bool test_validation(void)
 {
 	struct fixture fixture;
@@ -547,6 +687,10 @@ static bool test_validation(void)
 	fixture.receiver.b1_error_bits = 1;
 	CHECK(!v34_data_receiver_is_valid(&fixture.receiver),
 	      "B1 error count exceeded its received-bit count");
+	fixture.receiver = saved;
+	fixture.receiver.b1_head_bits = 1;
+	CHECK(!v34_data_receiver_is_valid(&fixture.receiver),
+	      "a B1 head was accepted before any B1 frame");
 	return true;
 }
 
@@ -597,6 +741,7 @@ int main(void)
 		{ "B1 and superframe handoff", test_b1_and_superframe_handoff },
 		{ "B1 errors and rejection", test_b1_errors_and_rejection },
 		{ "completed B1 qualification", test_b1_qualification },
+		{ "B1 head report", test_b1_head_report },
 		{ "B1 schedule continuity", test_b1_schedule_continuity },
 		{ "disjoint receive regions", test_disjoint_receive_regions },
 		{ "validation", test_validation },

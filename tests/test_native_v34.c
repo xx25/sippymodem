@@ -190,6 +190,20 @@ static bool roundtrip(enum g711_law law, unsigned int rate, bool compression)
 		      modem->ec.lapm.v44_path == NULL &&
 		      memcmp(endpoints[side].received, payload[side ^ 1u], PAYLOAD) == 0,
 		      "endpoint %u lost negotiated mode or literal data", side);
+		/* One field diagnostic per completed peer B1, clean on this line. */
+		char text[256];
+		unsigned int b1_lines = 0, b1_clean = 0;
+		while (modem_diag_take(modem, text, sizeof(text))) {
+			if (strstr(text, " b1 errors=") == NULL)
+				continue;
+			b1_lines++;
+			if (strstr(text, " b1 errors=0/") != NULL &&
+			    strstr(text, " head=0/") != NULL &&
+			    strstr(text, " qualified=yes") != NULL)
+				b1_clean++;
+		}
+		CHECK(b1_lines == 1u && b1_clean == 1u,
+		      "endpoint %u B1 diagnostics: %u lines, %u clean", side, b1_lines, b1_clean);
 		modem_delete(modem);
 	}
 	return true;

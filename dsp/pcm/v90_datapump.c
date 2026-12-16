@@ -56,6 +56,7 @@ struct v90_datapump {
 	bool host_echo_margin_evaluated;
 	bool host_echo_delay_seeded;
 	bool upstream_quality_ready;
+	struct v34_b1_note b1_note;
 	struct v34_echo_timing echo_timing;
 	struct v92_training_echo training_echo;
 	struct v92_cpd_distances cpd_distances;
@@ -1541,6 +1542,14 @@ static int process_v90_g711(
 	}
 	if (!pcm_call_is_valid(&datapump->call))
 		goto failure;
+	{
+		struct v34_b1_report b1, failed;
+		bool available = pcm_call_get_b1_report(&datapump->call, &b1);
+		uint32_t failures = pcm_call_get_failed_b1(&datapump->call, &failed);
+
+		v34_datapump_note_b1(dp->modem, &datapump->b1_note, available, &b1,
+			failures, &failed);
+	}
 	*exact_output = true;
 	return connected ? DPSTAT_CONNECT : DPSTAT_OK;
 

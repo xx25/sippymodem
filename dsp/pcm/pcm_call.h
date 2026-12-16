@@ -576,6 +576,10 @@ struct pcm_call {
 	 * recovery, with one extra failed exchange before conventional fallback. */
 	bool pcm_upstream_trained;
 	bool suppress_v90_info1d_3429;
+	/* Diagnostics only: the last conventional upstream B1 that failed
+	 * qualification, kept because its retrain replaces the receiver. */
+	struct v34_b1_report failed_b1;
+	uint32_t failed_b1_count;
 };
 
 /* Valid digital V.92 PCM data path. Filter-output alternates are useful
@@ -782,6 +786,15 @@ bool pcm_call_get_data_rates(
 	const struct pcm_call *call,
 	uint32_t *transmit_bits_per_second,
 	uint32_t *receive_bits_per_second);
+
+/* The digital modem's completed upstream B1 on a conventional (V.34) upstream,
+ * once online; false otherwise, including during rate renegotiation. */
+bool pcm_call_get_b1_report(
+	const struct pcm_call *call, struct v34_b1_report *report);
+/* Upstream B1s that failed qualification so far; the last one is copied to
+ * `report` when the count is nonzero. */
+uint32_t pcm_call_get_failed_b1(
+	const struct pcm_call *call, struct v34_b1_report *report);
 
 /* Consume and produce one character after start_data_path. `received_octet`
  * preserves exact PCM codeword semantics for the analogue downstream receiver;

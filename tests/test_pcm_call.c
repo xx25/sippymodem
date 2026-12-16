@@ -2189,6 +2189,20 @@ static bool run_configured_call(
 		      analog.upstream_source.frames,
 		      analog.source_failure_checked,
 		      digital.source_failure_checked);
+		{
+			struct v34_b1_report report;
+			bool conventional =
+				pcm_call_uses_conventional_upstream(&digital.call);
+
+			CHECK(!pcm_call_get_b1_report(&analog.call, &report) &&
+			      !pcm_call_get_b1_report(&digital.call, NULL) &&
+			      pcm_call_get_b1_report(&digital.call, &report) == conventional &&
+			      (!conventional ||
+			       (report.bits != 0u && report.qualified &&
+				report.head_errors <= report.errors)),
+			      "law %u digital B1 report did not match its upstream",
+			      (unsigned int)law);
+		}
 		CHECK(pcm_call_get_data_rates(
 			      &analog.call, &analog_transmit_rate,
 			      &analog_receive_rate) &&
@@ -5456,6 +5470,8 @@ static bool run_rate_renegotiation_case(
 	      digital.call.state.data_path.digital.pending_upstream_count == 0u,
 	      "law %u rate-renegotiation pair did not reach ordinary data",
 	      (unsigned int)law);
+	CHECK(pcm_call_get_b1_report(&digital.call, &(struct v34_b1_report){ 0 }),
+	      "law %u online digital call had no B1 report", (unsigned int)law);
 	transmitted_before = analog.upstream_source.frames;
 	received_before = digital.upstream_frames;
 	old_data_mapping =
@@ -5614,6 +5630,10 @@ static bool run_rate_renegotiation_case(
 	}
 	CHECK(v90_cp_receiver_init(&reset_parser) == V90_CP_OK,
 	      "law %u rate-renegotiation parser fixture failed",
+	      (unsigned int)law);
+	CHECK(!pcm_call_get_b1_report(&digital.call, &(struct v34_b1_report){ 0 }) &&
+	      pcm_call_get_failed_b1(&digital.call, NULL) == 0u,
+	      "law %u B1 report survived into rate renegotiation",
 	      (unsigned int)law);
 	CHECK(renegotiation_started &&
 	      digital.call.stage == PCM_CALL_DATA_PATH &&

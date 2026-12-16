@@ -49,6 +49,14 @@ bool v34_data_receiver_is_valid(
 	       v34_mapping_parameters_are_equal(
 		       &receiver->mapping_decoder.parameters, &expected) &&
 	       receiver->b1_error_bits <= receiver->b1_received_bits &&
+	       receiver->b1_head_error_bits <= receiver->b1_error_bits &&
+	       receiver->b1_head_error_bits <= receiver->b1_head_bits &&
+	       receiver->b1_head_bits <= receiver->b1_received_bits &&
+	       receiver->b1_error_bits - receiver->b1_head_error_bits <=
+		       receiver->b1_received_bits - receiver->b1_head_bits &&
+	       receiver->b1_head_spill_bits <= V34_SCRAMBLER_BITS &&
+	       receiver->b1_head_spill_bits <= receiver->b1_head_bits &&
+	       (receiver->b1_head_bits == 0u) == (receiver->b1_received_bits == 0u) &&
 	       b1_progress_is_valid(receiver);
 }
 
@@ -100,19 +108,45 @@ bool v34_data_receiver_b1_is_qualified(
 	       8u * receiver->b1_error_bits <= receiver->b1_received_bits;
 }
 
-static uint16_t b1_error_count(
-	const struct v34_received_mapping_frame *received)
+bool v34_data_receiver_b1_report(
+	const struct v34_data_receiver *receiver,
+	struct v34_b1_report *report)
 {
-	uint16_t errors = 0;
+	if (report == NULL || !v34_data_receiver_is_valid(receiver) ||
+	    receiver->b1_active || receiver->b1_received_bits == 0u)
+		return false;
+	*report = (struct v34_b1_report){
+		.bits = receiver->b1_received_bits,
+		.errors = receiver->b1_error_bits,
+		.head_bits = receiver->b1_head_bits,
+		.head_errors = receiver->b1_head_error_bits,
+		.qualified = v34_data_receiver_b1_is_qualified(receiver),
+	};
+	return true;
+}
 
+/* Count non-one bits. The first `head_primary` primary bits, and the
+ * auxiliary bit when `head_auxiliary`, also count as head errors. */
+static void b1_error_count(
+	const struct v34_received_mapping_frame *received,
+	uint8_t head_primary, bool head_auxiliary,
+	uint16_t *errors, uint16_t *head_errors)
+{
+	*errors = 0u;
+	*head_errors = 0u;
 	for (uint8_t index = 0; index < received->primary_bit_count; ++index) {
-		if (received->primary_bits[index] != 1u)
-			errors++;
+		if (received->primary_bits[index] != 1u) {
+			(*errors)++;
+			if (index < head_primary)
+				(*head_errors)++;
+		}
 	}
 	if (received->auxiliary_bit_count != 0u &&
-	    received->auxiliary_bit != 1u)
-		errors++;
-	return errors;
+	    received->auxiliary_bit != 1u) {
+		(*errors)++;
+		if (head_auxiliary)
+			(*head_errors)++;
+	}
 }
 
 enum v34_data_receive_result
@@ -148,11 +182,29 @@ v34_data_receiver_receive_mapping_frame(
 		uint16_t frame_bits = (uint16_t)(decoded.primary_bit_count +
 					       decoded.auxiliary_bit_count);
 		bool complete = decoded.mapping_frame.completes_data_frame;
+		bool first = next.b1_received_bits == 0u;
+		uint8_t head_primary = decoded.primary_bit_count;
+		uint16_t errors, head_errors;
 
+		if (first) {
+			next.b1_head_bits = frame_bits;
+		} else {
+			uint8_t spill = (uint8_t)(V34_SCRAMBLER_BITS -
+						  next.b1_head_spill_bits);
+
+			if (head_primary > spill)
+				head_primary = spill;
+			next.b1_head_spill_bits =
+				(uint8_t)(next.b1_head_spill_bits + head_primary);
+			next.b1_head_bits =
+				(uint16_t)(next.b1_head_bits + head_primary);
+		}
+		b1_error_count(&decoded, head_primary, first, &errors, &head_errors);
 		next.b1_received_bits =
 			(uint16_t)(next.b1_received_bits + frame_bits);
-		next.b1_error_bits = (uint16_t)(
-			next.b1_error_bits + b1_error_count(&decoded));
+		next.b1_error_bits = (uint16_t)(next.b1_error_bits + errors);
+		next.b1_head_error_bits =
+			(uint16_t)(next.b1_head_error_bits + head_errors);
 		next.b1_active = !complete;
 		result = complete ? V34_DATA_RECEIVE_B1_COMPLETE :
 				    V34_DATA_RECEIVE_B1_IN_PROGRESS;

@@ -100,6 +100,10 @@ struct v34_call {
 	bool round_trip_delay_stored;
 	bool retrain_active;
 	bool failed;
+	/* Diagnostics only: the last B1 that failed qualification. Its retrain
+	 * replaces the receiver in the same sample, so the report is kept here. */
+	struct v34_b1_report failed_b1;
+	uint32_t failed_b1_count;
 };
 
 enum v34_call_result v34_call_init(
@@ -125,6 +129,14 @@ enum v34_call_result v34_call_start_cleardown(struct v34_call *call);
 bool v34_call_is_valid(const struct v34_call *call);
 bool v34_call_has_failed(const struct v34_call *call);
 bool v34_call_is_online(const struct v34_call *call);
+/* The completed B1 of the current online data mode; false while offline,
+ * while a rate renegotiation owns the receiver, or with no completed B1. */
+bool v34_call_get_b1_report(
+	const struct v34_call *call, struct v34_b1_report *report);
+/* B1s that failed qualification so far; the last one is copied to `report`
+ * when the count is nonzero. */
+uint32_t v34_call_get_failed_b1(
+	const struct v34_call *call, struct v34_b1_report *report);
 
 /* Copy the negotiated data directions once Phase 4 has prepared them. */
 bool v34_call_get_data_startup(

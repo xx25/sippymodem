@@ -4545,6 +4545,31 @@ static uint8_t online_upstream_rate_units(
 		.upstream_rate_2400_bps_units;
 }
 
+bool pcm_call_get_b1_report(
+	const struct pcm_call *call, struct v34_b1_report *report)
+{
+	return pcm_call_is_online(call) &&
+	       pcm_call_uses_conventional_upstream(call) &&
+	       call->local_role == V90_DIGITAL_MODEM &&
+	       !call->state.data_path.digital.rate_renegotiation_active &&
+	       call->state.data_path.digital.upstream_stage ==
+		       V90_DIGITAL_PATH_UPSTREAM_DATA &&
+	       v34_data_receiver_b1_report(
+		       &call->state.data_path.digital.upstream.data.decisions
+				.data_receiver.data_receiver,
+		       report);
+}
+
+uint32_t pcm_call_get_failed_b1(
+	const struct pcm_call *call, struct v34_b1_report *report)
+{
+	if (call == NULL || call->failed_b1_count == 0u)
+		return 0u;
+	if (report != NULL)
+		*report = call->failed_b1;
+	return call->failed_b1_count;
+}
+
 bool pcm_call_get_data_rates(
 	const struct pcm_call *call,
 	uint32_t *transmit_bits_per_second,
@@ -5712,6 +5737,10 @@ static enum pcm_call_result data_octet_owned(
 	    data_path_is_online_owned(call) &&
 	    !v34_data_receiver_b1_is_qualified(&call->state.data_path.digital
 		    .upstream.data.decisions.data_receiver.data_receiver)) {
+		if (v34_data_receiver_b1_report(&call->state.data_path.digital
+			    .upstream.data.decisions.data_receiver.data_receiver,
+			    &call->failed_b1))
+			call->failed_b1_count++;
 		emitted = (struct pcm_call_data_event){ 0 };
 		result = begin_retrain(call, RETRAIN_LOCAL);
 	}
