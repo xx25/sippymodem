@@ -37,7 +37,124 @@ struct modem_host {
 	uint64_t remote_partial_start_ns;
 	uint32_t remote_partial_timestamp;
 	uint64_t remote_partial_window_ns;
+	/* Diagnostics only: see modem_host_receive_lead. */
+	struct modem_host_receive_lead receive_lead;
+	size_t lead_cycle_minimum;
+	uint32_t lead_source_timestamp;
+	uint32_t lead_generation;
+	struct rtp_receiver_stats lead_stats_last;
+	uint64_t lead_concealed_pending;
+	bool lead_observed;
+	bool lead_baseline_valid;
+	bool lead_seen_idle;
+	bool lead_stream_seen;
+	bool lead_advanced;
+	bool lead_cycle_open;
 };
+
+static const size_t receive_lead_band_samples[MODEM_HOST_RECEIVE_LEAD_BANDS] = {
+	5u * MEDIA_SAMPLE_RATE / 1000u, 10u * MEDIA_SAMPLE_RATE / 1000u,
+	20u * MEDIA_SAMPLE_RATE / 1000u, 40u * MEDIA_SAMPLE_RATE / 1000u,
+};
+
+void modem_host_reset_receive_lead(struct modem_host *host)
+{
+	if (host == NULL)
+		return;
+	host->receive_lead = (struct modem_host_receive_lead){ 0 };
+	host->lead_concealed_pending = 0;
+	host->lead_observed = host->lead_baseline_valid = false;
+	host->lead_seen_idle = host->lead_stream_seen = false;
+	host->lead_advanced = host->lead_cycle_open = false;
+}
+
+/* A lifetime counter's growth since the last look. The receiver lives as
+ * long as the host and never resets its counters; the wrap is a guard only. */
+static uint64_t counter_growth(uint64_t now, uint64_t last)
+{
+	return now >= last ? now - last : now;
+}
+
+/* Diagnostics only; called with every status the paced clock observes in
+ * answered media. */
+static void note_receive_lead(struct modem_host *host,
+	const struct rtp_playout_status *status)
+{
+	struct modem_host_receive_lead *lead = &host->receive_lead;
+	struct rtp_receiver_stats stats = sip_session_receiver_stats(host->session);
+	bool advanced;
+
+	/* The counters span every call on the line, and a hold stops the paced
+	 * clock: growth counts only between looks of one active stretch. */
+	if (host->lead_baseline_valid) {
+		lead->late_samples += counter_growth(stats.late_samples,
+			host->lead_stats_last.late_samples);
+		host->lead_concealed_pending += counter_growth(stats.samples_concealed,
+			host->lead_stats_last.samples_concealed);
+	}
+	host->lead_stats_last = stats;
+	host->lead_baseline_valid = true;
+	host->lead_observed = true;
+	if (!status->stream_active) {
+		if (!host->lead_stream_seen)
+			host->lead_seen_idle = true;
+		return;
+	}
+	/* The first active look counts as an advance only when answered media
+	 * was seen idle first: then this stream did not start before the answer. */
+	advanced = host->lead_stream_seen ?
+		(status->source_timestamp != host->lead_source_timestamp ||
+		 status->generation != host->lead_generation) :
+		host->lead_seen_idle;
+	if (advanced) {
+		if (host->lead_cycle_open) {
+			if (lead->cycles == 0 ||
+			    host->lead_cycle_minimum < lead->minimum_samples)
+				lead->minimum_samples = host->lead_cycle_minimum;
+			for (size_t band = 0; band < MODEM_HOST_RECEIVE_LEAD_BANDS; ++band)
+				if (host->lead_cycle_minimum < receive_lead_band_samples[band])
+					lead->below[band]++;
+			lead->cycles++;
+			lead->concealed_samples += host->lead_concealed_pending;
+			host->lead_cycle_open = false;
+		}
+		/* Concealment before the first advance is startup, not a cycle. */
+		host->lead_concealed_pending = 0;
+		host->lead_advanced = true;
+	}
+	/* The first look in answered media only records where the stream is: an
+	 * advance made before the answer must not start a cycle. */
+	if (!host->lead_stream_seen || advanced) {
+		host->lead_source_timestamp = status->source_timestamp;
+		host->lead_generation = status->generation;
+		host->lead_stream_seen = true;
+	}
+	if (!host->lead_advanced)
+		return;
+	if (!host->lead_cycle_open ||
+	    status->clock_lead_samples < host->lead_cycle_minimum) {
+		host->lead_cycle_minimum = status->clock_lead_samples;
+		host->lead_cycle_open = true;
+	}
+}
+
+bool modem_host_receive_lead(const struct modem_host *host,
+	struct modem_host_receive_lead *lead)
+{
+	if (host == NULL || lead == NULL || !host->paced_clock ||
+	    !host->lead_observed)
+		return false;
+	*lead = host->receive_lead;
+	/* Late drops since the last look, up to this report. */
+	if (host->lead_baseline_valid)
+		lead->late_samples += counter_growth(
+			sip_session_receiver_stats(host->session).late_samples,
+			host->lead_stats_last.late_samples);
+	lead->target_samples = host->receive_clock.reserve_samples;
+	lead->tail_open = host->lead_cycle_open;
+	lead->tail_samples = host->lead_cycle_open ? host->lead_cycle_minimum : 0;
+	return true;
+}
 
 static bool use_remote_clock(const struct modem_host *host)
 {
@@ -75,6 +192,12 @@ static void synchronize_audio(struct modem_host *host)
 		host->remote_time_valid = false;
 		host->remote_stream_valid = false;
 		host->remote_partial_active = false;
+		if (host->lead_baseline_valid) {
+			host->receive_lead.late_samples += counter_growth(
+				sip_session_receiver_stats(host->session).late_samples,
+				host->lead_stats_last.late_samples);
+			host->lead_baseline_valid = false;
+		}
 	}
 	host->media_was_configured = media_configured;
 }
@@ -344,6 +467,8 @@ enum modem_host_result modem_host_step(
 				frames += processed;
 				if (host->last_audio_scheduler_result != AUDIO_SCHEDULER_OK) break;
 				struct rtp_playout_status status = sip_session_playout_status(host->session);
+				if (use_remote_clock(host) && audio_scheduler_is_active(&host->audio_scheduler))
+					note_receive_lead(host, &status);
 				if (use_remote_clock(host) && audio_scheduler_is_active(&host->audio_scheduler) &&
 				    !receive_clock_observe(&host->receive_clock, &status)) {
 					host->last_audio_scheduler_result = AUDIO_SCHEDULER_CLOCK_ERROR;

@@ -67,6 +67,9 @@ uint16_t sip_session_rtp_local_port(
 bool sip_session_media_cleanup_pending(const struct sip_session *session);
 size_t sip_session_remote_clock_frames(
 	const struct sip_session *session);
+/* Diagnostics: the current stream receiver's lifetime counters. */
+struct rtp_receiver_stats sip_session_receiver_stats(
+	const struct sip_session *session);
 struct rtp_playout_status sip_session_playout_status(
 	const struct sip_session *session);
 bool sip_session_pad_clock_frame(struct sip_session *session);

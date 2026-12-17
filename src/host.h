@@ -76,6 +76,45 @@ net_socket modem_host_media_poll_fd(
 void *modem_host_media_read_handle(const struct modem_host *host);
 
 unsigned int modem_host_rtp_local_port(const struct modem_host *host);
+
+/* Diagnostics: how close the paced receive clock came to running out of
+ * received audio during the current or last call's answered media. Lead is
+ * the receiver's clock lead: source time buffered ahead of playout (holes
+ * and remaining prefill included; never below zero, so zero means at or past
+ * empty). A cycle runs from one advance of the received stream to the next;
+ * the first opens only after an advance seen in answered media (or the first
+ * audio after answered media was seen idle). A cycle's
+ * lowest lead counts once the next advance closes it, so the drain after the
+ * far end stops is left out of the cycles and reported as the open tail.
+ * Idle looks (no stream, e.g. while a re-INVITE restarts the receiver) are
+ * not cycles: an idle stretch is a stopped far end, not a late one. */
+enum { MODEM_HOST_RECEIVE_LEAD_BANDS = 4 };
+struct modem_host_receive_lead {
+	/* The configured reserve (buffer plus one frame). The clock steers
+	 * within +-20 ms of reserve + peer packet - frame: above it for a
+	 * peer's larger packets, below it for smaller ones. */
+	size_t target_samples;
+	/* Lowest lead of any closed cycle; meaningful when cycles > 0. */
+	size_t minimum_samples;
+	uint64_t cycles;
+	/* Closed cycles whose lowest lead was below 5, 10, 20 and 40 ms. */
+	uint64_t below[MODEM_HOST_RECEIVE_LEAD_BANDS];
+	/* The cycle no advance closed: its lowest lead so far. */
+	bool tail_open;
+	size_t tail_samples;
+	/* Received audio dropped for arriving behind playout (a duplicate of
+	 * audio already played included), to the end of the call. */
+	uint64_t late_samples;
+	/* Audio played as fill for missing input (loss, or a far end that
+	 * paused), up to the last closed cycle. */
+	uint64_t concealed_samples;
+};
+/* Starts a new call's measurement; call once per call, before its media. */
+void modem_host_reset_receive_lead(struct modem_host *host);
+/* False when this call has observed no answered media, or the line does not
+ * pace its receive clock. Owner thread only, with no media job in flight. */
+bool modem_host_receive_lead(const struct modem_host *host,
+	struct modem_host_receive_lead *lead);
 bool modem_host_media_cleanup_pending(const struct modem_host *host);
 size_t modem_host_frame_samples(const struct modem_host *host);
 struct audio_levels modem_host_take_audio_levels(struct modem_host *host);

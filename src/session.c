@@ -298,6 +298,12 @@ size_t sip_session_remote_clock_frames(
 		       0;
 }
 
+struct rtp_receiver_stats sip_session_receiver_stats(
+	const struct sip_session *session)
+{
+	return rtp_runtime_receiver_stats(session != NULL ? session->rtp : NULL);
+}
+
 struct rtp_playout_status sip_session_playout_status(
 	const struct sip_session *session)
 {

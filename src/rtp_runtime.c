@@ -262,6 +262,13 @@ size_t rtp_runtime_remote_clock_frames(
 	return runtime != NULL ? runtime->remote_clock_frames : 0;
 }
 
+struct rtp_receiver_stats rtp_runtime_receiver_stats(
+	const struct rtp_runtime *runtime)
+{
+	return runtime != NULL ? runtime->stream.receiver.stats :
+		(struct rtp_receiver_stats){ 0 };
+}
+
 struct rtp_playout_status rtp_runtime_playout_status(
 	const struct rtp_runtime *runtime)
 {
