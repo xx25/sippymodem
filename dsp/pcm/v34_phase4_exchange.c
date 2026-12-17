@@ -511,13 +511,13 @@ static enum v34_phase4_exchange_result start_transmit_mp(
 }
 
 static enum v34_phase4_exchange_result prepare_local_mp(
-	struct v34_phase4_exchange *exchange)
+	struct v34_phase4_exchange *exchange, uint32_t *events)
 {
 	struct v34_mp_parameters *parameters =
 		v34_mp_record_common_parameters_mutable(&exchange->transmit_mp);
 	struct v34_q14_coefficient coefficients[V34_PRECODER_TAP_COUNT];
+	struct v34_receive_rate_selection selection;
 	uint8_t *maximum;
-	uint8_t selected;
 	bool allow_precoder;
 
 	if (exchange->receive.feedback_training_complete)
@@ -537,15 +537,18 @@ static enum v34_phase4_exchange_result prepare_local_mp(
 		&parameters->maximum_answer_to_call_rate_2400_bps_units :
 		&parameters->maximum_call_to_answer_rate_2400_bps_units;
 
-	if (v34_data_quality_select_receive_rate(
+	if (v34_data_quality_select_receive_rate_report(
 		    peer_transmit_profile(exchange)->symbol_rate,
 		    parameters->data_rate_capability_mask, *maximum,
-		    &exchange->receive.line.equalizer.quality, &selected) !=
+		    &exchange->receive.line.equalizer.quality, &selection) !=
 	    V34_DATA_QUALITY_OK)
 		return V34_PHASE4_EXCHANGE_NUMERIC_FAILURE;
-	*maximum = selected;
-	return v34_mp_record_is_valid(&exchange->transmit_mp) ?
-		V34_PHASE4_EXCHANGE_OK : V34_PHASE4_EXCHANGE_NUMERIC_FAILURE;
+	*maximum = selection.selected_rate_2400_bps_units;
+	if (!v34_mp_record_is_valid(&exchange->transmit_mp))
+		return V34_PHASE4_EXCHANGE_NUMERIC_FAILURE;
+	exchange->local_rate_selection = selection;
+	*events |= V34_PHASE4_EXCHANGE_EVENT_RECEIVE_RATE_SELECTED;
+	return V34_PHASE4_EXCHANGE_OK;
 }
 
 static enum v34_phase4_exchange_result start_transmit_data(
@@ -596,7 +599,7 @@ static enum v34_phase4_exchange_result prepare_transmitter(
 		*events |= V34_PHASE4_EXCHANGE_EVENT_TRANSMIT_J_FINISHED;
 	}
 	if (!exchange->transmit_mp_started && trn_ready_for_mp(exchange)) {
-		result = prepare_local_mp(exchange);
+		result = prepare_local_mp(exchange, events);
 		if (result != V34_PHASE4_EXCHANGE_OK)
 			return result;
 		result = start_transmit_mp(exchange, false);
@@ -830,7 +833,7 @@ static enum v34_phase4_exchange_result accept_mp_record(
 	acknowledged = record_is_acknowledged(&record);
 	set_record_acknowledgment(&record, false);
 	if (!exchange->peer_mp_received) {
-		result = prepare_local_mp(exchange);
+		result = prepare_local_mp(exchange, events);
 		if (result != V34_PHASE4_EXCHANGE_OK)
 			return result;
 		exchange->peer_mp = record;

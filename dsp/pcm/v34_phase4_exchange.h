@@ -3,6 +3,7 @@
 #ifndef V34_PHASE4_EXCHANGE_H
 #define V34_PHASE4_EXCHANGE_H
 
+#include "v34_data_quality.h"
 #include "v34_data_startup.h"
 #include "v34_data_stream.h"
 #include "v34_echo_timing.h"
@@ -45,6 +46,8 @@ enum v34_phase4_exchange_event {
 	V34_PHASE4_EXCHANGE_EVENT_ONLINE = 1u << 15,
 	V34_PHASE4_EXCHANGE_EVENT_RATE_RENEGOTIATION = 1u << 16,
 	V34_PHASE4_EXCHANGE_EVENT_TRANSMIT_S_BAR_STARTED = 1u << 17,
+	/* Diagnostics: local_rate_selection was just written. */
+	V34_PHASE4_EXCHANGE_EVENT_RECEIVE_RATE_SELECTED = 1u << 18,
 };
 
 enum {
@@ -114,6 +117,9 @@ struct v34_phase4_exchange {
 	bool rate_renegotiation;
 	bool locally_initiated;
 	bool failed;
+	/* Diagnostics only: the local receive-rate selection, announced by
+	 * V34_PHASE4_EXCHANGE_EVENT_RECEIVE_RATE_SELECTED. */
+	struct v34_receive_rate_selection local_rate_selection;
 };
 
 enum v34_phase4_exchange_result v34_phase4_exchange_init(

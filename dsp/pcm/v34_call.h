@@ -104,6 +104,10 @@ struct v34_call {
 	 * replaces the receiver in the same sample, so the report is kept here. */
 	struct v34_b1_report failed_b1;
 	uint32_t failed_b1_count;
+	/* Diagnostics only: the latest local receive-rate selection, kept here
+	 * because a retrain or failure replaces the Phase 4 state. */
+	struct v34_receive_rate_selection rate_selection;
+	bool rate_selection_stored;
 };
 
 enum v34_call_result v34_call_init(
@@ -118,6 +122,13 @@ enum v34_call_result v34_call_init_from_phase2(
 /* Begin the role-specific full retrain with 70 ms of line silence. The
  * negotiated INFO0 capability records remain owned by the call. */
 enum v34_call_result v34_call_start_retrain(struct v34_call *call);
+
+/* Diagnostics: the latest local receive-rate selection, announced by
+ * V34_PHASE4_EXCHANGE_EVENT_RECEIVE_RATE_SELECTED in an observation. It
+ * survives a retrain or failure in the same sample. False before the first. */
+bool v34_call_get_receive_rate_selection(
+	const struct v34_call *call,
+	struct v34_receive_rate_selection *selection);
 
 /* Return NO_COMMON_RATE if the current receive rate cannot be lowered. */
 enum v34_call_result v34_call_downshift_receive(struct v34_call *call);

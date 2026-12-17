@@ -17,6 +17,7 @@
 
 #include <inttypes.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -228,6 +229,52 @@ static struct dp *create_v34(
 	struct modem *modem, enum DP_ID id, int caller, int sample_rate,
 	int max_fragment, const struct dp_operations *operations);
 static int delete_v34(struct dp *dp);
+/* Ratio of two error powers in dB; the receive-rate selection compares a
+ * metric with thresholds on the same scale. A zero operand, which the
+ * quantised metric can be on a clean line, prints as +/-99.9. */
+static double power_ratio_db(int16_t numerator, int16_t denominator)
+{
+	if (numerator <= 0 || denominator <= 0)
+		return numerator > 0 ? 99.9 : -99.9;
+	return 10.0 * log10((double)numerator / (double)denominator);
+}
+
+/* One line per local receive-rate choice: the enabled rates, what the
+ * equalizer measured, the threshold of the chosen rate, and how far the next
+ * enabled rate up was missed. margin_db is the headroom at the chosen rate
+ * (<= 0 with floor=1: every rate failed); short_db the improvement the
+ * next rate would have needed, absent when none is enabled above. The baud is
+ * the peer's transmit symbol rate the selection was made for. */
+static void log_receive_rate_selection(struct v34_datapump *datapump)
+{
+	struct v34_receive_rate_selection selection;
+	const struct v34_symbol_rate_parameters *symbol;
+	double baud = 0.0;
+	char higher[48] = "";
+
+	if (!v34_call_get_receive_rate_selection(&datapump->call, &selection))
+		return;
+	symbol = v34_symbol_rate_parameters(selection.symbol_rate);
+	if (symbol != NULL && symbol->denominator != 0)
+		baud = (double)symbol->numerator / symbol->denominator;
+	if (selection.higher_rate_2400_bps_units != 0u)
+		snprintf(higher, sizeof(higher), " next=%u next_thr=%d short_db=%.1f",
+			(unsigned)selection.higher_rate_2400_bps_units * V34_RATE_STEP,
+			selection.higher_threshold,
+			power_ratio_db(selection.metric, selection.higher_threshold));
+	modem_diag(datapump->dp.modem,
+		"v34-rx-select baud=%.0f mask=0x%04x max=%u rate=%u metric=%d thr=%d "
+		"margin_db=%.1f window=%s%s%s rtd_ms=%u",
+		baud, (unsigned)selection.enabled_rate_mask,
+		(unsigned)selection.maximum_rate_2400_bps_units * V34_RATE_STEP,
+		(unsigned)selection.selected_rate_2400_bps_units * V34_RATE_STEP,
+		selection.metric, selection.selected_threshold,
+		power_ratio_db(selection.selected_threshold, selection.metric),
+		selection.recent_window ? "recent" : "full",
+		selection.floor ? " floor=1" : "", higher,
+		(unsigned)(datapump->call.round_trip_delay_samples / 8u));
+}
+
 static int process_v34(
 	struct dp *dp, void *receive, void *transmit, int count,
 	const bool *received_mask);
@@ -1446,7 +1493,9 @@ static int process_v34(
 		}
 	}
 	for (int index = 0; index < count; ++index) {
-		struct v34_call_observation observation;
+		/* Zeroed: an early call failure leaves it unwritten, and the
+		 * diagnostics below read it before the result check. */
+		struct v34_call_observation observation = { 0 };
 		struct v34_received_mapping_frame received;
 		enum splice_guard_action guard = splice_guard_sample(datapump, receive[index]);
 		/* Raw transport has no frame owner to discard into: deliver as before. */
@@ -1470,6 +1519,12 @@ static int process_v34(
 			&datapump->call, receive[index], source_mapping_frame,
 			datapump, &transmit[index], &observation, &received);
 
+		/* Before the failure check: a selection is worth a line even when
+		 * the data startup it feeds is then refused. */
+		if (observation.processed == V34_CALL_PHASE4 &&
+		    (observation.events.phase4 &
+		     V34_PHASE4_EXCHANGE_EVENT_RECEIVE_RATE_SELECTED) != 0)
+			log_receive_rate_selection(datapump);
 		if (result != V34_CALL_OK) {
 			modem_note_disconnect(dp->modem, result != V34_CALL_PEER_CLEARDOWN,
 				result == V34_CALL_PEER_CLEARDOWN ? "peer requested V.34 cleardown" :
