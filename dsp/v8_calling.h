@@ -53,6 +53,10 @@ struct v8_calling {
 	struct v8_menu_detector joint_menu_detector;
 	struct v8_menu local_menu;
 	struct v8_menu negotiated_menu;
+	/* The answerer's confirmed JM as received, kept even when it holds no
+	 * common modulation; diagnostics only. */
+	struct v8_menu observed_joint_menu;
+	bool joint_menu_observed;
 	struct v92_qc1_receiver qc_receiver;
 	struct v92_qc1_message qc_request;
 	struct v92_qc1_message qc_response;

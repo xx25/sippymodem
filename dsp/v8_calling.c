@@ -364,6 +364,8 @@ static enum v8_calling_result exchange_menu_sample(
 	if (confirmed) {
 		enum v8_menu_result selection_result;
 
+		calling->observed_joint_menu = remote_menu;
+		calling->joint_menu_observed = true;
 		calling->qc_enabled = false;
 		if (v8_joint_menu_select(
 			    &calling->local_menu, &remote_menu, &joint_menu) !=

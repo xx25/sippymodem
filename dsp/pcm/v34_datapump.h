@@ -7,6 +7,8 @@
 
 struct dp_operations;
 
+#include "v34_info0.h"
+#include "v34_mp.h"
 #include "v34_profile.h"
 
 #include <stdbool.h>
@@ -24,6 +26,14 @@ struct v34_b1_note {
 	bool reported;
 };
 
+/* The peer's capability records as last logged; zero-initialised. */
+struct v34_peer_note {
+	struct v34_info0 info0;
+	struct v34_mp_parameters mp;
+	bool info0_logged;
+	bool mp_logged;
+};
+
 const struct dp_operations *v34_datapump_operations(enum DP_ID id);
 
 /* Log one line per completed peer B1, called once per media block. A
@@ -33,6 +43,11 @@ const struct dp_operations *v34_datapump_operations(enum DP_ID id);
 void v34_datapump_note_b1(struct modem *modem, struct v34_b1_note *note,
 	bool available, const struct v34_b1_report *report,
 	uint32_t failures, const struct v34_b1_report *failed);
+
+/* Log the peer's INFO0 and MP once each and again when one changes. Either may
+ * be NULL: not received yet, or not part of this modulation. */
+void v34_datapump_note_peer(struct modem *modem, struct v34_peer_note *note,
+	const struct v34_info0 *info0, const struct v34_mp_record *mp);
 
 /* Copy a pending fallback retrain before the modem deletes this owner. */
 bool v34_datapump_pcm_retrain_handoff(

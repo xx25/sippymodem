@@ -101,6 +101,11 @@ struct v8_menu_detector {
 	bool current_overflow;
 	bool have_previous;
 	bool confirmed;
+	/* Diagnostics only: the last sequence that did not decode as a menu,
+	 * and how many did not. Never read by the detector itself. */
+	uint8_t rejected[V8_MAX_INFORMATION_OCTETS];
+	uint8_t rejected_count;
+	uint16_t rejections;
 };
 
 enum v8_menu_result v8_call_menu_init(

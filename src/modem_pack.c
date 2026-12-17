@@ -450,6 +450,9 @@ static void detector_finish(struct modem *m)
 	}
 
 	PACK_DBG("detector finished.\n");
+	modem_diag(m, "v42-detect ec=%d answer=%02x%02x matched=%d text=%u",
+		d->ec_enable ? 1 : 0, residue_pattern[0], residue_pattern[1], d->rx_count,
+		d->text.length);
 	m->packer.detector.tx_count = 0;
 	m->bit_timer = 0;
 	m->bit_timer_func = NULL;

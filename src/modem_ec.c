@@ -812,6 +812,19 @@ static void start_passive_wait(struct modem *m)
 	m->ec.lapm.passive_establishment_expired = false;
 }
 
+/* The peer's XID whole: its limits, its compression offer and any maker's
+ * own parameters. Repeats of a retried exchange are not worth a record each. */
+static void log_xid(struct lapm_state *l, const frame_t *f, const char *kind)
+{
+	enum { LOGGED_PER_CALL = 4 };
+
+	if (f == NULL || f->buf == NULL || f->count < 2 ||
+	    l->modem->diag.xids_logged >= LOGGED_PER_CALL)
+		return;
+	++l->modem->diag.xids_logged;
+	modem_diag_octets(l->modem, kind, f->buf + 2, (size_t)f->count - 2U);
+}
+
 static int rx_xid_command(struct lapm_state *l, frame_t *f)
 {
 	struct lapm_xid_config config;
@@ -825,6 +838,7 @@ static int rx_xid_command(struct lapm_state *l, frame_t *f)
 	bool pending = xid_pending(l);
 	enum xid_decode_result decoded;
 
+	log_xid(l, f, "xid-cmd");
 	if (!duplicate && l->state == LAPM_DATA)
 		return -1;
 	decoded = decode_xid(l, f, &config);
@@ -886,6 +900,7 @@ static enum rx_xid_response_result rx_xid_response(
 	struct v44_offer offer;
 	enum xid_decode_result decoded = decode_xid(l, f, &config);
 
+	log_xid(l, f, "xid-rsp");
 	if (decoded == XID_INVALID_COMPRESSION)
 		return RX_XID_RESPONSE_FATAL;
 	if (decoded == XID_COUNTEROFFER) {

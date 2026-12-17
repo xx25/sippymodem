@@ -192,8 +192,12 @@ static bool roundtrip(enum g711_law law, unsigned int rate, bool compression)
 		      "endpoint %u lost negotiated mode or literal data", side);
 		/* One field diagnostic per completed peer B1, clean on this line. */
 		char text[256];
-		unsigned int b1_lines = 0, b1_clean = 0;
+		unsigned int b1_lines = 0, b1_clean = 0, info0 = 0, mp = 0, detect = 0, xid = 0;
 		while (modem_diag_take(modem, text, sizeof(text))) {
+			info0 += strstr(text, " v34-info0 rates=2400,") != NULL;
+			mp += strstr(text, " v34-mp type=") != NULL && strstr(text, " mask=0x") != NULL;
+			detect += strstr(text, " v42-detect ec=1 ") != NULL;
+			xid += strstr(text, side ? " octets xid-cmd len=" : " octets xid-rsp len=") != NULL;
 			if (strstr(text, " b1 errors=") == NULL)
 				continue;
 			b1_lines++;
@@ -204,6 +208,9 @@ static bool roundtrip(enum g711_law law, unsigned int rate, bool compression)
 		}
 		CHECK(b1_lines == 1u && b1_clean == 1u,
 		      "endpoint %u B1 diagnostics: %u lines, %u clean", side, b1_lines, b1_clean);
+		CHECK(info0 == 1u && mp == 1u && detect <= 1u && xid >= 1u,
+		      "endpoint %u peer diagnostics: info0=%u mp=%u detect=%u xid=%u",
+		      side, info0, mp, detect, xid);
 		modem_delete(modem);
 	}
 	return true;

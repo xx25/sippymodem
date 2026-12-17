@@ -2723,6 +2723,16 @@ static bool test_v8_handoff(void)
 				      strstr(caller_log, "v8-cm") == NULL,
 			      "V.8 menus were not recorded for handoff %u: %s",
 			      (unsigned int)selections[selection].handoff, answerer_log);
+			/* The caller records the answerer's JM the same way, once. */
+			const char *jm = strstr(caller_log, "v8-jm fn=6 mod=");
+			CHECK(jm != NULL && strstr(jm + 1, "v8-jm") == NULL &&
+				      strstr(jm, " pcm=") != NULL && strstr(jm, " pcm=") < strstr(jm, " | ours ") &&
+				      strstr(caller_log, "v8-answer ansam=1 wait_ms=") != NULL &&
+				      strstr(caller_log, "octets jm len=") != NULL &&
+				      strstr(answerer_log, "octets cm len=") != NULL &&
+				      strstr(answerer_log, "v8-jm") == NULL,
+			      "the answerer's menu was not recorded for handoff %u: %s",
+			      (unsigned int)selections[selection].handoff, caller_log);
 		}
 		if (expected == DP_V91) {
 			const struct dp_operations *pcm = modem_dp_get_registered_ops(DP_V91);
@@ -2752,6 +2762,79 @@ static bool test_v8_handoff(void)
 		modem_delete(caller);
 		modem_delete(answerer);
 	}
+	return true;
+}
+
+/* A call that ends inside V.8 says how far it came; one that chose a
+ * modulation does not (test_v8_handoff drains those rings first). */
+static bool test_v8_caller_end(void)
+{
+	const struct dp_operations *operations = modem_dp_get_registered_ops(DP_V8);
+	struct modem_driver driver = {
+		.name = "V.8 caller end", .start = unused_start,
+		.stop = unused_stop, .ioctl = unused_control,
+	};
+	const char *const expected[] = {
+		"v8-caller-end state=wait-answer result=ok ansam=0 wait_ms=2000 ",
+		"v8-caller-end state=cm-wait-jm result=ok ansam=1 ",
+	};
+
+	CHECK(operations != NULL, "V.8 operations unavailable");
+	for (unsigned answered = 0; answered < 2; ++answered) {
+		struct modem *caller = create_compat_modem(&driver, "V.8 caller");
+		struct modem *answerer = create_compat_modem(&driver, "V.8 answerer");
+		CHECK(caller != NULL && answerer != NULL, "V.8 endpoints did not initialize");
+		struct dp *calling = operations->create(caller, DP_V34, 1, MODEM_RATE, MODEM_FRAG, operations);
+		struct dp *answering = operations->create(answerer, DP_V34, 0, MODEM_RATE, MODEM_FRAG, operations);
+		CHECK(calling != NULL && answering != NULL, "V.8 handshakes did not initialize");
+		int16_t silence[MODEM_FRAG] = { 0 }, calling_audio[MODEM_FRAG] = { 0 };
+		int16_t answering_audio[MODEM_FRAG] = { 0 };
+		char record[MODEM_DIAG_TEXT] = "";
+		bool tone = false;
+		for (unsigned frame = 0; frame < (answered ? 6u : 2u) * MODEM_RATE / MODEM_FRAG && !tone; ++frame) {
+			/* The answerer never hears the caller's CM, so it sends no JM. */
+			CHECK(operations->process(answering, silence, answering_audio, MODEM_FRAG, NULL) == DPSTAT_OK &&
+			      operations->process(calling, answered ? answering_audio : silence,
+				      calling_audio, MODEM_FRAG, NULL) == DPSTAT_OK,
+			      "V.8 ended early");
+			while (modem_diag_take(caller, record, sizeof(record)))
+				tone = tone || strstr(record, "v8-answer ansam=1 wait_ms=") != NULL;
+		}
+		CHECK(tone == (answered != 0), "ANSam was reported %d times", tone);
+		CHECK(operations->delete(calling) == 0 && modem_diag_take(caller, record, sizeof(record)) &&
+			      strstr(record, expected[answered]) != NULL &&
+			      strstr(record, " jm_open=0 jm_octets=0 jm_rejects=0 ") != NULL &&
+			      !modem_diag_take(caller, record, sizeof(record)),
+		      "the end of a call inside V.8 was recorded as '%s'", record);
+		CHECK(operations->delete(answering) == 0 && !modem_diag_take(answerer, record, sizeof(record)),
+		      "an answerer recorded a caller's end");
+		modem_delete(caller);
+		modem_delete(answerer);
+	}
+	return true;
+}
+
+static bool test_diag_octets(void)
+{
+	struct modem_driver driver = {
+		.name = "octets", .start = unused_start, .stop = unused_stop, .ioctl = unused_control,
+	};
+	struct modem *modem = create_compat_modem(&driver, "octets");
+	uint8_t octets[70];
+	char text[MODEM_DIAG_TEXT];
+
+	CHECK(modem != NULL, "modem did not initialize");
+	for (size_t i = 0; i < sizeof(octets); ++i)
+		octets[i] = (uint8_t)(0xf0 + i);
+	modem_diag_octets(modem, "xid-rsp", octets, sizeof(octets));
+	modem_diag_octets(modem, "none", NULL, 0);
+	CHECK(modem_diag_take(modem, text, sizeof(text)) &&
+	      strstr(text, "octets xid-rsp len=70 at=0 f0f1f2") != NULL && strlen(text) < sizeof(text) - 1 &&
+	      strcmp(text + strlen(text) - 4, "2e2f") == 0, "first octets record: '%s'", text);
+	CHECK(modem_diag_take(modem, text, sizeof(text)) &&
+	      strstr(text, "octets xid-rsp len=70 at=64 303132333435") != NULL &&
+	      !modem_diag_take(modem, text, sizeof(text)), "last octets record: '%s'", text);
+	modem_delete(modem);
 	return true;
 }
 
@@ -13168,6 +13251,8 @@ int main(void)
 		{ "escape holds candidate bytes", test_escape_holds_candidate_bytes },
 		{ "V.8 datapump mapping", test_v8_datapump_mapping },
 		{ "V.8 handoff", test_v8_handoff },
+		{ "V.8 caller end", test_v8_caller_end },
+		{ "diagnostic octets", test_diag_octets },
 		{ "V.8 PCM menu wire", test_v8_pcm_menu_wire },
 		{ "V.91 PCM handoff without V.34", test_v91_pcm_handoff_without_v34 },
 		{ "V.91 repeated INFO0 escape", test_v91_info0_escape },

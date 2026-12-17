@@ -820,6 +820,27 @@ static bool test_empty_pcm_refusal(void)
 	return true;
 }
 
+/* A menu that does not decode is kept for diagnosis and confirms nothing. */
+static bool test_rejected_menu_is_kept(void)
+{
+	static const uint8_t malformed[] = { 0xc1, 0x45, 0x2a, 0x2a };
+	struct v8_menu_detector detector;
+	struct v8_menu menu;
+	size_t sequence_bits = V8_PREAMBLE_BITS + ARRAY_LENGTH(malformed) * V8_FRAMED_OCTET_BITS;
+	bool confirmed = true;
+
+	CHECK(v8_menu_detector_init(&detector) == V8_MENU_OK &&
+	      detector.rejections == 0 && detector.rejected_count == 0 &&
+	      feed_control_bits(&detector, malformed, ARRAY_LENGTH(malformed),
+				2u * sequence_bits + V8_PREAMBLE_BITS, &menu, &confirmed) &&
+	      !confirmed && detector.rejections == 2 &&
+	      detector.rejected_count == ARRAY_LENGTH(malformed) &&
+	      memcmp(detector.rejected, malformed, sizeof(malformed)) == 0,
+	      "a rejected V.8 menu was not kept: %u times, %u octets",
+	      (unsigned)detector.rejections, (unsigned)detector.rejected_count);
+	return true;
+}
+
 static bool test_unindicated_pcm_roles(void)
 {
 	/* A repeated deployed JM retains a digital-role category even though
@@ -1212,6 +1233,7 @@ int main(void)
 		{ "joint validation", test_joint_validation },
 		{ "empty PCM refusal", test_empty_pcm_refusal },
 		{ "unindicated PCM roles", test_unindicated_pcm_roles },
+		{ "rejected menu kept", test_rejected_menu_is_kept },
 		{ "empty PCM refusal without access", test_empty_pcm_refusal_without_access },
 		{ "repeated menu confirmation", test_repeated_menu_confirmation },
 		{ "mismatched menu restart", test_mismatched_menu_restart },

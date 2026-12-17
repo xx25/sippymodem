@@ -57,6 +57,7 @@ struct v90_datapump {
 	bool host_echo_delay_seeded;
 	bool upstream_quality_ready;
 	struct v34_b1_note b1_note;
+	struct v34_peer_note peer_note;
 	struct v34_echo_timing echo_timing;
 	struct v92_training_echo training_echo;
 	struct v92_cpd_distances cpd_distances;
@@ -1549,6 +1550,13 @@ static int process_v90_g711(
 
 		v34_datapump_note_b1(dp->modem, &datapump->b1_note, available, &b1,
 			failures, &failed);
+		/* Only an analogue peer sends the INFO0 that describes its modem. */
+		v34_datapump_note_peer(dp->modem, &datapump->peer_note,
+			!datapump->call.peer_info0_stored ||
+			datapump->call.local_role != V90_DIGITAL_MODEM ? NULL :
+			datapump->call.protocol == PCM_PROTOCOL_V92 ?
+				&datapump->call.peer_info0.v92_analog.v90 :
+				&datapump->call.peer_info0.analog, NULL);
 	}
 	*exact_output = true;
 	return connected ? DPSTAT_CONNECT : DPSTAT_OK;

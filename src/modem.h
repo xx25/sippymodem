@@ -351,6 +351,7 @@ struct modem_diag {
 	 * peer probes after them, and those the peer left unanswered. */
 	unsigned splices, splice_fails, probes, probe_silent;
 	uint8_t next_new_ns;
+	uint8_t xids_logged;
 	bool training, linked, ever_linked, rx_seen, in_gap, in_t403, ended;
 };
 
@@ -622,6 +623,9 @@ extern void modem_note_disconnect(struct modem *m, bool local, const char *reaso
 /* Field diagnostics: append a record, drain one (false when empty), and let
  * the periodic link summary and retrain detection run. The application calls
  * modem_diag_tick and drains after each media step. */
+/* Record octets received from the peer as hex, in as many records as it takes. */
+extern void modem_diag_octets(struct modem *m, const char *kind,
+	const uint8_t *octets, size_t count);
 extern void modem_diag(struct modem *m, const char *format, ...)
 	__attribute__((format(printf, 2, 3)));
 extern bool modem_diag_take(struct modem *m, char *text, size_t size);

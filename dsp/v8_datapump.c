@@ -96,6 +96,8 @@ struct v8_datapump {
 	bool restarted;
 	bool legacy_v32;
 	bool call_menu_logged;
+	bool answer_signal_logged;
+	bool joint_menu_logged;
 };
 
 /* Field diagnostics: V.8 menus as text. */
@@ -152,7 +154,90 @@ static void log_call_menu(struct v8_datapump *datapump)
 		cm->pstn_access_present ? "" : "absent/", cm->pstn_access,
 		modulation_list(answering->local_menu.modulations, ours, sizeof(ours)),
 		pcm_list(&answering->local_menu, our_pcm, sizeof(our_pcm)));
+	modem_diag_octets(datapump->dp.modem, "cm", answering->call_menu_detector.previous,
+		answering->call_menu_detector.previous_count);
 	datapump->call_menu_logged = true;
+}
+
+static unsigned long elapsed_ms(const struct v8_datapump *datapump)
+{
+	return (unsigned long)((uint64_t)datapump->elapsed_samples * 1000u / MODEM_RATE);
+}
+
+/* What the answerer sent on a call we placed: its ANSam, then its JM. */
+static void log_answerer(struct v8_datapump *datapump)
+{
+	const struct v8_calling *calling = &datapump->handshake.calling;
+
+	if (!datapump->answer_signal_logged &&
+	    calling->state != V8_CALLING_WAIT_ANSWER_SIGNAL &&
+	    calling->state != V8_CALLING_FAILED) {
+		modem_diag(datapump->dp.modem, "v8-answer ansam=1 wait_ms=%lu", elapsed_ms(datapump));
+		datapump->answer_signal_logged = true;
+	}
+	if (!datapump->joint_menu_logged && calling->joint_menu_observed) {
+		const struct v8_menu *jm = &calling->observed_joint_menu;
+		char mod[96], pcm[32], ours[96], our_pcm[32];
+
+		modem_diag(datapump->dp.modem,
+			"v8-jm fn=%u mod=%s pcm=%s lapm=%d access=%s0x%02x | ours mod=%s pcm=%s",
+			(unsigned)jm->call_function, modulation_list(jm->modulations, mod, sizeof(mod)),
+			pcm_list(jm, pcm, sizeof(pcm)), jm->lapm ? 1 : 0,
+			jm->pstn_access_present ? "" : "absent/", jm->pstn_access,
+			modulation_list(calling->local_menu.modulations, ours, sizeof(ours)),
+			pcm_list(&calling->local_menu, our_pcm, sizeof(our_pcm)));
+		modem_diag_octets(datapump->dp.modem, "jm", calling->joint_menu_detector.previous,
+			calling->joint_menu_detector.previous_count);
+		datapump->joint_menu_logged = true;
+	}
+}
+
+static const char *calling_state_name(enum v8_calling_state state)
+{
+	switch (state) {
+	case V8_CALLING_WAIT_ANSWER_SIGNAL: return "wait-answer";
+	case V8_CALLING_EXCHANGE_MENUS: return "cm-wait-jm";
+	case V8_CALLING_SEND_CJ: return "cj";
+	case V8_CALLING_SEND_QC1:
+	case V8_CALLING_QC_TX_TAIL:
+	case V8_CALLING_QC_COMPLETE: return "quick-connect";
+	case V8_CALLING_COMPLETE: return "complete";
+	case V8_CALLING_FAILED: return "failed";
+	}
+	return "unknown";
+}
+
+/* A call we placed that left V.8 without a choice: how far it came, the
+ * tones the far end gave, and whatever it sent that did not read as JM. */
+static void log_caller_end(struct v8_datapump *datapump)
+{
+	const struct v8_calling *calling = &datapump->handshake.calling;
+	const struct v8_menu_detector *jm = &calling->joint_menu_detector;
+	char tones[64] = "";
+	size_t used = 0;
+
+	if (MODEM_AUTOMODE(datapump->dp.modem))
+		for (unsigned i = 0; i < LEGACY_TONE_COUNT; ++i)
+			if (datapump->answer_tones[i].tone_present) {
+				char name[8];
+
+				snprintf(name, sizeof(name), "%u", legacy_tones[i].frequency);
+				append_name(tones, sizeof(tones), &used, name);
+			}
+	modem_diag(datapump->dp.modem,
+		"v8-caller-end state=%s result=%s ansam=%d wait_ms=%lu cm_gap=%s "
+		"jm_open=%d jm_octets=%u jm_rejects=%u info0=%u tones=%s legacy=%d",
+		calling_state_name(calling->state), v8_calling_result_name(calling->terminal_result),
+		datapump->answer_signal_logged ? 1 : 0, elapsed_ms(datapump),
+		!calling->cm_retry.decided ? "undecided" :
+			calling->cm_retry.windows ? "measured" : "off",
+		jm->sequence_open ? 1 : 0, (unsigned)jm->current_count, (unsigned)jm->rejections,
+		(unsigned)datapump->info0_repetitions, used ? tones : "none",
+		datapump->legacy != NULL ? (int)datapump->legacy->id : 0);
+	if (jm->sequence_open && jm->current_count != 0)
+		modem_diag_octets(datapump->dp.modem, "jm-partial", jm->current, jm->current_count);
+	if (jm->rejected_count != 0)
+		modem_diag_octets(datapump->dp.modem, "jm-rejected", jm->rejected, jm->rejected_count);
 }
 
 static struct dp *create_v8(
@@ -456,6 +541,8 @@ static int delete_v8(struct dp *dp)
 
 	if (datapump == NULL)
 		return -1;
+	if (datapump->caller && !datapump->handoff_requested && datapump->elapsed_samples != 0)
+		log_caller_end(datapump);
 	if (datapump->legacy != NULL)
 		datapump->legacy->op->delete(datapump->legacy);
 	free(datapump->ds0_probe);
@@ -628,6 +715,7 @@ static int process_v8_samples(
 				&datapump->handshake.calling, receive, transmit,
 				(size_t)count);
 
+		log_answerer(datapump);
 		failed = result != V8_CALLING_OK;
 		if (failed)
 			modem_note_disconnect(dp->modem, true, v8_calling_result_name(result));
@@ -814,6 +902,8 @@ static int observe_v34_info0(
 		if (datapump->info0_repetitions < 2)
 			continue;
 
+		modem_diag(modem, "v8-select role=caller early-info0 wait_ms=%lu state=%s",
+			elapsed_ms(datapump), calling_state_name(datapump->handshake.calling.state));
 		modem->dp_requested = DP_V34;
 		modem->dsp_info.startup = MODEM_STARTUP_UNKNOWN;
 		modem->dsp_info.v8_lapm = false;
@@ -933,6 +1023,8 @@ static int observe_legacy_answer(struct v8_datapump *datapump, const int16_t *re
 			v8_datapump_modulation(id)))) {
 			if (!start_legacy(datapump, id, false))
 				return DPSTAT_ERROR;
+			modem_diag(datapump->dp.modem, "v8-legacy tone=%u dp=%d wait_ms=%lu during_cm=%d",
+				legacy_tones[tone].frequency, (int)id, elapsed_ms(datapump), exchanging ? 1 : 0);
 		}
 	}
 	return DPSTAT_OK;

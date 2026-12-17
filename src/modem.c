@@ -367,6 +367,22 @@ void modem_diag(struct modem *m, const char *format, ...)
 	++d->count;
 }
 
+void modem_diag_octets(struct modem *m, const char *kind,
+	const uint8_t *octets, size_t count)
+{
+	enum { PER_RECORD = 64 };
+	char text[2 * PER_RECORD + 1];
+
+	if (kind == NULL || (octets == NULL && count != 0))
+		return;
+	for (size_t start = 0; start < count; start += PER_RECORD) {
+		size_t length = count - start < PER_RECORD ? count - start : PER_RECORD;
+		for (size_t i = 0; i < length; ++i)
+			snprintf(text + 2 * i, 3, "%02x", octets[start + i]);
+		modem_diag(m, "octets %s len=%zu at=%zu %s", kind, count, start, text);
+	}
+}
+
 bool modem_diag_take(struct modem *m, char *text, size_t size)
 {
 	if (m == NULL || text == NULL || size == 0)

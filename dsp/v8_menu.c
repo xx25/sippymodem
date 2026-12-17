@@ -463,6 +463,12 @@ static void reject_current_sequence(
 {
 	detector->previous_count = 0;
 	detector->have_previous = false;
+	if (detector->current_count != 0) {
+		memcpy(detector->rejected, detector->current, detector->current_count);
+		detector->rejected_count = detector->current_count;
+		if (detector->rejections != UINT16_MAX)
+			++detector->rejections;
+	}
 }
 
 static void finish_current_sequence(

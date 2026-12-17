@@ -17,6 +17,7 @@
 
 #include <inttypes.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,6 +223,7 @@ struct v34_datapump {
 	bool retrain_carrier_acquired;
 	bool pcm_retrain_pending;
 	struct v34_b1_note b1_note;
+	struct v34_peer_note peer_note;
 };
 
 static struct dp *create_v34(
@@ -1578,6 +1580,13 @@ static int process_v34(
 
 		v34_datapump_note_b1(dp->modem, &datapump->b1_note, available, &b1,
 			failures, &failed);
+		v34_datapump_note_peer(dp->modem, &datapump->peer_note,
+			datapump->call.stage == V34_CALL_PHASE2 &&
+			datapump->call.state.phase2.peer_info0_stored ?
+				&datapump->call.state.phase2.peer_info0 : NULL,
+			datapump->call.stage == V34_CALL_PHASE4 &&
+			datapump->call.state.phase4.peer_mp_received ?
+				&datapump->call.state.phase4.peer_mp : NULL);
 	}
 	if (datapump->pcm_restart != NULL &&
 	    datapump->call.stage == V34_CALL_RETRAIN_SILENCE) {
@@ -1606,6 +1615,70 @@ static void log_b1(struct modem *modem, const struct v34_b1_report *report)
 		(unsigned)(report->errors - report->head_errors),
 		(unsigned)(report->bits - report->head_bits),
 		report->qualified ? "yes" : "no");
+}
+
+static void log_info0(struct modem *modem, const struct v34_info0 *info0)
+{
+	uint8_t payload[8] = { 0 };
+	char raw[2 * sizeof(payload) + 1] = "";
+	static const char *const clocks[] = { "internal", "receive", "external" };
+
+	if (v34_info0_encode(info0, payload, sizeof(payload)) == V34_INFO0_OK)
+		for (size_t i = 0; i < (V34_INFO0_PAYLOAD_BITS + 7) / 8 && i < sizeof(payload); ++i)
+			snprintf(raw + 2 * i, 3, "%02x", payload[i]);
+	modem_diag(modem,
+		"v34-info0 rates=2400%s%s,3000,3200%s carriers=%s%s%s%s tx3429=%d power_cut=%d "
+		"rate_diff=%u cme=%d c1664=%d clock=%s raw=%s",
+		info0->symbol_rate_2743_supported ? ",2743" : "",
+		info0->symbol_rate_2800_supported ? ",2800" : "",
+		info0->symbol_rate_3429_supported ? ",3429" : "",
+		info0->low_carrier_3000_supported ? "L3000" : "-",
+		info0->high_carrier_3000_supported ? "H3000" : "-",
+		info0->low_carrier_3200_supported ? "L3200" : "-",
+		info0->high_carrier_3200_supported ? "H3200" : "-",
+		info0->symbol_rate_3429_transmit_permitted ? 1 : 0,
+		info0->transmit_power_reduction_supported ? 1 : 0,
+		(unsigned)info0->maximum_symbol_rate_difference_steps,
+		info0->cme_modem ? 1 : 0, info0->constellation_1664_supported ? 1 : 0,
+		(unsigned)info0->transmit_clock_source < 3u ?
+			clocks[info0->transmit_clock_source] : "?", raw);
+}
+
+void v34_datapump_note_peer(struct modem *modem, struct v34_peer_note *note,
+	const struct v34_info0 *info0, const struct v34_mp_record *mp)
+{
+	if (info0 != NULL) {
+		struct v34_info0 seen = *info0;
+
+		/* The acknowledgment is the exchange's progress, not the peer's kind. */
+		seen.acknowledges_peer_info0 = false;
+		if (!note->info0_logged || !v34_info0_equal(&note->info0, &seen)) {
+			log_info0(modem, &seen);
+			note->info0 = seen;
+			note->info0_logged = true;
+		}
+	}
+	const struct v34_mp_parameters *common = v34_mp_record_common_parameters(mp);
+	if (common != NULL) {
+		struct v34_mp_parameters seen = *common;
+
+		seen.acknowledges_peer_mp = false;
+		if (!note->mp_logged || !v34_mp_parameters_are_equal(&note->mp, &seen)) {
+			modem_diag(modem,
+				"v34-mp type=%d call_to_answer=%u answer_to_call=%u mask=0x%04x asym=%d "
+				"trellis=%u nonlinear=%d shaping=%d aux=%d",
+				mp->type == V34_MP_RECORD_TYPE1 ? 1 : 0,
+				seen.maximum_call_to_answer_rate_2400_bps_units * 2400u,
+				seen.maximum_answer_to_call_rate_2400_bps_units * 2400u,
+				(unsigned)seen.data_rate_capability_mask, seen.asymmetric_rates_enabled ? 1 : 0,
+				(unsigned)v34_trellis_state_count(seen.remote_transmitter_trellis),
+				seen.remote_transmitter_nonlinear_encoding ? 1 : 0,
+				seen.remote_transmitter_expanded_shaping ? 1 : 0,
+				seen.auxiliary_channel_enabled ? 1 : 0);
+			note->mp = seen;
+			note->mp_logged = true;
+		}
+	}
 }
 
 void v34_datapump_note_b1(struct modem *modem, struct v34_b1_note *note,
