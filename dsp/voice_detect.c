@@ -11,6 +11,10 @@ enum {
 	SPEECH_FRAMES_REQUIRED = 10,
 	/* Level spread, in tenths of a dB, required among those frames. */
 	SPEECH_LEVEL_SPREAD = 50,
+	/* Frames beside a beep that may hold its edge, or the click after it. */
+	TONE_EDGE_FRAMES = 3,
+	/* Set apart from other tonal entries, which go down to -2000. */
+	BEEP_ENTRY = -4000,
 	/* Consecutive frames of answer tone that rule out a voice call. */
 	ANSWER_TONE_FRAMES = 10,
 };
@@ -22,12 +26,41 @@ static const double TONAL_PREDICTION_GAIN_DB = 22.0;
 /* cos(2 pi f / 8000) for f = 1800 Hz. A steady tone above that is a modem or
  * fax answer tone (2100 or 2225 Hz); network tones and beeps lie below. */
 static const double ANSWER_TONE_FIRST_LAG = 0.156;
+/* A beep's half periods mirror one another, and still do when it is loud
+ * enough to be clipped and its harmonics defeat the predictor. Lags 3 to 11
+ * are tones above 360 Hz, above the pitch of a voice. Some lines answer with
+ * loud 500-Hz pulses for two seconds before their modem speaks, probably the
+ * request of a caller-ID box. */
+static const int MIRROR_FIRST_LAG = 3;
+static const int MIRROR_LAST_LAG = 11;
+static const double MIRROR_CORRELATION = 0.96;
 static const double ANSWER_TONE_SECOND_LAG = -0.85;
 
 void voice_detect_init(struct voice_detect *detector)
 {
 	if (detector != NULL)
 		memset(detector, 0, sizeof(*detector));
+}
+
+static double normalized_lag(const int16_t *frame, int lag)
+{
+	double product = 0.0, first = 0.0, second = 0.0;
+
+	for (int i = lag; i < VOICE_DETECT_FRAME_SAMPLES; i++) {
+		product += (double)frame[i] * frame[i - lag];
+		first += (double)frame[i] * frame[i];
+		second += (double)frame[i - lag] * frame[i - lag];
+	}
+	return first > 0.0 && second > 0.0 ? product / sqrt(first * second) : 0.0;
+}
+
+static bool is_beep(const int16_t *frame)
+{
+	for (int lag = MIRROR_FIRST_LAG; lag <= MIRROR_LAST_LAG; lag++)
+		if (normalized_lag(frame, lag) <= -MIRROR_CORRELATION &&
+		    normalized_lag(frame, 2 * lag) >= MIRROR_CORRELATION)
+			return true;
+	return false;
 }
 
 static double prediction_gain_db(const int16_t *frame, double *rms,
@@ -86,6 +119,22 @@ static double prediction_gain_db(const int16_t *frame, double *rms,
 	return 10.0 * log10(correlation[0] / error);
 }
 
+/* The frames a beep begins and ends in hold part of it, at any level: pulses
+ * would make syllables of them. Not beside other tonal frames, which voiced
+ * speech has too. */
+static bool borders_beep(const struct voice_detect *detector, int index)
+{
+	const int count = VOICE_DETECT_HISTORY_FRAMES;
+	/* Oldest first; the newest frame and the oldest are not neighbours. */
+	const int age = (index - detector->history_index + count) % count;
+
+	for (int step = -TONE_EDGE_FRAMES; step <= TONE_EDGE_FRAMES; step++)
+		if (age + step >= 0 && age + step < count &&
+		    detector->history[(index + step + count) % count] == BEEP_ENTRY)
+			return true;
+	return false;
+}
+
 static void classify_frame(struct voice_detect *detector)
 {
 	double rms;
@@ -100,7 +149,9 @@ static void classify_frame(struct voice_detect *detector)
 		double level = 200.0 * log10(rms / ACTIVITY_FLOOR_RMS) + 1.0;
 
 		entry = (int16_t)(level > 2000.0 ? 2000 : (int)level);
-		if (gain >= TONAL_PREDICTION_GAIN_DB || answer_tone)
+		if (is_beep(detector->frame))
+			entry = BEEP_ENTRY;
+		else if (gain >= TONAL_PREDICTION_GAIN_DB || answer_tone)
 			entry = (int16_t)-entry;
 		else
 			detector->speech_frames++;
@@ -127,7 +178,7 @@ static void classify_frame(struct voice_detect *detector)
 		int value = detector->history[i];
 		int j;
 
-		if (value <= 0)
+		if (value <= 0 || borders_beep(detector, i))
 			continue;
 		for (j = speech; j > 0 && levels[j - 1] > value; j--)
 			levels[j] = levels[j - 1];

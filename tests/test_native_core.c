@@ -8,6 +8,7 @@
 #include <single_tone.h>
 #include <v21.h>
 #include <v42_xid.h>
+#include <voice_detect.h>
 #include <v44_character_path.h>
 #include <datapump.h>
 #include <line_startup.h>
@@ -2811,6 +2812,80 @@ static bool test_v8_caller_end(void)
 		modem_delete(caller);
 		modem_delete(answerer);
 	}
+	return true;
+}
+
+/* Somebody speaking is told from what lines and modems send while a call
+ * waits for its answer tone. */
+static bool test_voice_detect(void)
+{
+	enum { SPEECH, CLIPPED_PULSES, SOFT_PULSES, RINGBACK, ANSWER_TONE, KINDS };
+	static const char *const names[] = { "speech", "clipped 500-Hz pulses",
+		"soft 500-Hz pulses", "ringback", "answer tone" };
+	static const double scales[] = { 0.25, 0.5, 1.0 };
+
+	for (unsigned kind = 0; kind < KINDS; ++kind)
+		for (unsigned scale = 0; scale < ARRAY_LENGTH(scales); ++scale) {
+			struct voice_detect detector;
+			double resonator[3][2] = { { 0 } };
+			bool voice = false;
+			double phase = 0.0;
+			unsigned heard = 0;
+
+			voice_detect_init(&detector);
+			for (unsigned n = 0; n < 4u * MODEM_RATE && !voice; ++n) {
+				const double time = (double)n / MODEM_RATE, turn = 6.283185307179586 * time;
+				double value = 0.0;
+
+				if (kind == SPEECH) {
+					/* Pitch pulses through three formants, in syllables. */
+					static const double formants[] = { 660.0, 1720.0, 2410.0 };
+					double syllable = fmod(time, 0.28), pulse;
+					double pitch = 118.0 + 22.0 * sin(turn * 0.7);
+
+					phase += pitch / MODEM_RATE;
+					pulse = phase >= 1.0 ? 1.0 : 0.0;
+					phase -= pulse;
+					for (unsigned f = 0; f < 3; ++f) {
+						double out = pulse + 1.9 * cos(6.283185307179586 * formants[f] / MODEM_RATE) *
+							resonator[f][0] - 0.9025 * resonator[f][1];
+						resonator[f][1] = resonator[f][0];
+						resonator[f][0] = out;
+						value += out;
+					}
+					value *= syllable < 0.2 ? 9000.0 * sin(3.14159265358979 * syllable / 0.2) : 0.0;
+				} else if (kind == CLIPPED_PULSES || kind == SOFT_PULSES) {
+					/* One period of a caller-ID box's request as a line
+					 * delivered it, and its level every 10 ms. */
+					static const int16_t clipped[16] = { 27136, 32256, 32256, 31232,
+						31232, 31232, 11008, -5504, -17920, -31232, -32256, -32256,
+						-31232, -31232, -17920, -6272 };
+					static const int16_t level[] = { 8, 134, 24647, 26446, 27102, 26597,
+						26244, 26253, 21345, 535, 286, 154, 83, 46, 24, 13, 8, 8, 8,
+						8, 8, 8, 8, 8, 8, 8, 18551, 26942, 26879, 26318, 26265,
+						26160, 26170, 26196, 26203, 26234, 26173, 14229, 458, 231,
+						148, 1588, 244, 42, 38, 28, 18, 23, 18060, 25919, 26756,
+						26581, 26373, 26313, 25938, 25847, 25881, 25917, 25938,
+						25922, 15003, 558, 289, 194, 1594, 324, 54, 27, 32, 26 };
+					value = kind == CLIPPED_PULSES ? clipped[n % 16] :
+						20000.0 * sin(turn * 500.0);
+					value *= level[n / 80 % ARRAY_LENGTH(level)] / 26000.0;
+				} else if (kind == RINGBACK) {
+					value = fmod(time, 2.0) < 1.0 ? 11000.0 * sin(turn * 425.0) : 0.0;
+				} else {
+					value = 9000.0 * sin(turn * 2100.0) * (1.0 + 0.2 * sin(turn * 15.0));
+				}
+				value = fmax(-32000.0, fmin(32000.0, value)) * scales[scale];
+				int16_t sample = (int16_t)lround(value);
+				voice = voice_detect_process(&detector, &sample, 1);
+				heard = n;
+			}
+			/* Nobody should have to listen to a modem for long. */
+			CHECK(kind != SPEECH || heard < MODEM_RATE, "speech at %.2f was recognized after %u ms",
+			      scales[scale], heard * 1000u / MODEM_RATE);
+			CHECK(voice == (kind == SPEECH), "%s at %.2f: voice=%d after %u ms of speech-like signal",
+			      names[kind], scales[scale], voice, voice_detect_speech_ms(&detector));
+		}
 	return true;
 }
 
@@ -13253,6 +13328,7 @@ int main(void)
 		{ "V.8 handoff", test_v8_handoff },
 		{ "V.8 caller end", test_v8_caller_end },
 		{ "diagnostic octets", test_diag_octets },
+		{ "voice detection", test_voice_detect },
 		{ "V.8 PCM menu wire", test_v8_pcm_menu_wire },
 		{ "V.91 PCM handoff without V.34", test_v91_pcm_handoff_without_v34 },
 		{ "V.91 repeated INFO0 escape", test_v91_info0_escape },

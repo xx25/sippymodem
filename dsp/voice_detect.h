@@ -27,7 +27,8 @@ enum {
 struct voice_detect {
 	int16_t frame[VOICE_DETECT_FRAME_SAMPLES];
 	/* Per frame: 0 quiet, otherwise level in tenths of a dB above the
-	 * activity floor plus one; negative values mark tonal frames. */
+	 * activity floor plus one; negative values mark tonal frames, one fixed
+	 * value among them beeps. */
 	int16_t history[VOICE_DETECT_HISTORY_FRAMES];
 	uint16_t fill;
 	uint16_t history_index;
