@@ -5,6 +5,7 @@
 #include "test.h"
 
 #include <arpa/inet.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdbool.h>
@@ -474,6 +475,169 @@ static bool test_paced_loss_does_not_hold_transmission(void)
 	      modem_host_step(fixture.host, 0, NULL, &frames) == MODEM_HOST_OK && frames == 1 &&
 	      modem_host_step(fixture.host, 0, NULL, &frames) == MODEM_HOST_IDLE && frames == 0,
 	      "paced replacement call inherited clock state or renewed a burst");
+	clock_fixture_close(&fixture);
+	return true;
+}
+
+#define LEAD_INTERVAL UINT64_C(20000000)
+
+struct lead_expect {
+	size_t minimum;
+	uint64_t cycles, below[MODEM_HOST_RECEIVE_LEAD_BANDS];
+	uint64_t concealed, late;
+	bool tail_open;
+	size_t tail;
+};
+
+static bool check_lead(const char *name, struct modem_host *host,
+	const struct lead_expect *want)
+{
+	struct modem_host_receive_lead lead = { 0 };
+	bool ok = modem_host_receive_lead(host, &lead);
+	CHECK(ok && lead.target_samples == 640 &&
+	      lead.minimum_samples == want->minimum && lead.cycles == want->cycles &&
+	      memcmp(lead.below, want->below, sizeof(lead.below)) == 0 &&
+	      lead.concealed_samples == want->concealed &&
+	      lead.late_samples == want->late && lead.tail_open == want->tail_open &&
+	      lead.tail_samples == want->tail,
+	      "%s lead: ok=%d target=%zu min=%zu cycles=%" PRIu64
+	      " below=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
+	      " concealed=%" PRIu64 " late=%" PRIu64 " tail=%d/%zu", name, ok,
+	      lead.target_samples, lead.minimum_samples, lead.cycles,
+	      lead.below[0], lead.below[1], lead.below[2], lead.below[3],
+	      lead.concealed_samples, lead.late_samples, lead.tail_open,
+	      lead.tail_samples);
+	return true;
+}
+
+/* One frame interval: optionally send frame, then step. */
+static bool lead_tick(struct clock_fixture *fixture, uint64_t *tick,
+	uint32_t ssrc, int frame)
+{
+	size_t frames;
+	if (frame >= 0)
+		CHECK(clock_fixture_send_part(fixture, ssrc, (unsigned)frame, 0,
+		      CLOCK_FRAME_SAMPLES), "lead send failed");
+	CHECK(modem_host_step(fixture->host, *tick * LEAD_INTERVAL, NULL, &frames) ==
+	      MODEM_HOST_OK, "lead step failed");
+	++*tick;
+	return true;
+}
+
+static bool test_paced_receive_lead(void)
+{
+	struct clock_fixture fixture;
+	struct modem_host_receive_lead lead = { 0 };
+	uint64_t tick = 0;
+	int frame = 0;
+
+	/* Steady media, then a 60 ms stall whose packets arrive in a burst. */
+	CHECK(clock_fixture_open(&fixture, 60), "lead fixture failed");
+	CHECK(!modem_host_receive_lead(fixture.host, &lead), "lead before media");
+	for (int i = 0; i < 20; ++i)
+		CHECK(lead_tick(&fixture, &tick, 1, frame++), "steady");
+	/* The reserve is the 60 ms buffer plus one 20 ms frame. The first
+	 * advance opens the first cycle; the open one is the tail. */
+	CHECK(check_lead("steady", fixture.host, &(struct lead_expect){
+	      .minimum = 640, .cycles = 18, .tail_open = true, .tail = 640 }), "steady");
+	for (int i = 0; i < 3; ++i)
+		CHECK(lead_tick(&fixture, &tick, 1, -1), "stall");
+	for (int i = 0; i < 3; ++i)
+		CHECK(clock_fixture_send(&fixture, (unsigned)frame++), "burst");
+	for (int i = 0; i < 10; ++i)
+		CHECK(lead_tick(&fixture, &tick, 1, frame++), "recover");
+	/* 80 - 60 = 20 ms: below 40, not below 20. */
+	CHECK(check_lead("stall", fixture.host, &(struct lead_expect){
+	      .minimum = 160, .cycles = 28, .below = { 0, 0, 0, 1 },
+	      .tail_open = true, .tail = 640 }), "stall");
+	/* A 140 ms stall whose packets are lost. */
+	for (int i = 0; i < 7; ++i, ++frame)
+		CHECK(lead_tick(&fixture, &tick, 1, -1), "loss");
+	for (int i = 0; i < 10; ++i)
+		CHECK(lead_tick(&fixture, &tick, 1, frame++), "after loss");
+	/* Empty after 80 ms; the other 60 ms, and the lost frames, concealed. */
+	CHECK(check_lead("loss", fixture.host, &(struct lead_expect){
+	      .minimum = 0, .cycles = 38, .below = { 1, 1, 1, 2 },
+	      .concealed = 1120, .tail_open = true, .tail = 640 }), "loss");
+	/* Every packet now arrives 200 ms behind playout. */
+	for (int i = 0; i < 10; ++i, ++frame)
+		CHECK(lead_tick(&fixture, &tick, 1, frame - 10), "late");
+	/* Wholly late audio never advances the stream: no cycle closes, but
+	 * the late count and the emptied tail show it. */
+	CHECK(check_lead("late", fixture.host, &(struct lead_expect){
+	      .minimum = 0, .cycles = 38, .below = { 1, 1, 1, 2 },
+	      .concealed = 1120, .late = 1600, .tail_open = true, .tail = 0 }), "late");
+	/* A new call starts from nothing, even before its media. */
+	modem_host_reset_receive_lead(fixture.host);
+	CHECK(!modem_host_receive_lead(fixture.host, &lead), "reset kept the lead");
+	/* The receiver's counters span calls: only growth after the new call's
+	 * first look counts. */
+	for (int i = 0; i < 3; ++i, ++frame)
+		CHECK(lead_tick(&fixture, &tick, 1, frame - 10), "after reset");
+	/* A late packet taken in with no frame due still counts at the report. */
+	size_t no_frames;
+	CHECK(clock_fixture_send(&fixture, (unsigned)(frame - 10)) &&
+	      modem_host_step(fixture.host, (tick - 1) * LEAD_INTERVAL, NULL, &no_frames) ==
+	      MODEM_HOST_IDLE && no_frames == 0, "late packet between frames");
+	CHECK(check_lead("reset", fixture.host, &(struct lead_expect){
+	      .late = 480 }), "reset");
+	/* A hangup deactivates the scheduler before the report: the late audio
+	 * taken in since the last look must survive it. */
+	(void)modem_host_hangup(fixture.host);
+	CHECK(check_lead("hangup", fixture.host, &(struct lead_expect){
+	      .late = 480 }), "hangup");
+	clock_fixture_close(&fixture);
+
+	/* Answered media seen idle, then one packet and a stall: the first
+	 * audio opens a cycle, closed by the next packet. */
+	CHECK(clock_fixture_open(&fixture, 60), "idle fixture failed");
+	tick = 0;
+	for (int i = 0; i < 3; ++i)
+		CHECK(lead_tick(&fixture, &tick, 1, -1), "idle");
+	frame = 0;
+	CHECK(lead_tick(&fixture, &tick, 1, frame++), "first audio");
+	for (int i = 0; i < 8; ++i, ++frame)
+		CHECK(lead_tick(&fixture, &tick, 1, -1), "first stall");
+	CHECK(lead_tick(&fixture, &tick, 1, frame++), "second audio");
+	CHECK(check_lead("idle", fixture.host, &(struct lead_expect){
+	      .minimum = 0, .cycles = 1, .below = { 1, 1, 1, 1 },
+	      .concealed = 800, .tail_open = true, .tail = 640 }), "idle");
+	clock_fixture_close(&fixture);
+
+	/* A new stream at the same source time still closes the cycle. */
+	CHECK(clock_fixture_open(&fixture, 60), "restart fixture failed");
+	tick = 0;
+	for (frame = 0; frame < 10; )
+		CHECK(lead_tick(&fixture, &tick, 1, frame++), "first stream");
+	CHECK(lead_tick(&fixture, &tick, 2, frame - 1), "same-time stream");
+	CHECK(lead_tick(&fixture, &tick, 2, -1), "after restart");
+	CHECK(check_lead("restart", fixture.host, &(struct lead_expect){
+	      .minimum = 640, .cycles = 9, .tail_open = true, .tail = 480 }), "restart");
+	clock_fixture_close(&fixture);
+
+	/* Early media, then the answer and a replacement stream after a pause. */
+	CHECK(clock_fixture_open_call(&fixture, 60, true), "early fixture failed");
+	tick = 0;
+	for (frame = 0; frame < 5; )
+		CHECK(lead_tick(&fixture, &tick, 1, frame++), "early");
+	fake.connect_on_step = true;
+	CHECK(lead_tick(&fixture, &tick, 1, frame++), "answer");
+	for (int i = 0; i < 5; ++i)
+		CHECK(lead_tick(&fixture, &tick, 2, -1), "pause");
+	for (int i = 0; i < 30; ++i)
+		CHECK(lead_tick(&fixture, &tick, 2, frame++), "answered");
+	/* The early stream's advance does not open a cycle: the pause before
+	 * the replacement stream is not charged to the answered stream. */
+	CHECK(check_lead("early", fixture.host, &(struct lead_expect){
+	      .minimum = 640, .cycles = 29, .tail_open = true, .tail = 640 }), "early");
+	clock_fixture_close(&fixture);
+
+	/* Without a jitter buffer the clock is not paced: nothing to report. */
+	CHECK(clock_fixture_open(&fixture, 0), "unpaced fixture failed");
+	tick = 0;
+	for (frame = 0; frame < 5; )
+		CHECK(lead_tick(&fixture, &tick, 1, frame++), "unpaced");
+	CHECK(!modem_host_receive_lead(fixture.host, &lead), "unpaced lead");
 	clock_fixture_close(&fixture);
 	return true;
 }
@@ -1242,6 +1406,7 @@ int main(void)
 		{ "early-media clock handoff", test_early_media_clock_handoff },
 		{ "remote startup return path", test_remote_startup_qualifies_a_return_path },
 		{ "paced reordering", test_paced_reordering_keeps_transmit_running },
+		{ "paced receive lead", test_paced_receive_lead },
 		{ "paced loss", test_paced_loss_does_not_hold_transmission },
 		{ "paced reserve and watchdog", test_paced_small_reserve_and_watchdog },
 		{ "paced timestamp base change", test_paced_stream_follows_timestamp_rebase },

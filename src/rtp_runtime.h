@@ -42,6 +42,9 @@ size_t rtp_runtime_receive_tail_frames(const struct rtp_runtime *runtime);
 /* Complete frames of remote RTP time observed by the most recent drain. */
 size_t rtp_runtime_remote_clock_frames(
 	const struct rtp_runtime *runtime);
+/* Diagnostics: the current stream receiver's lifetime counters. */
+struct rtp_receiver_stats rtp_runtime_receiver_stats(
+	const struct rtp_runtime *runtime);
 struct rtp_playout_status rtp_runtime_playout_status(
 	const struct rtp_runtime *runtime);
 bool rtp_runtime_pad_clock_frame(struct rtp_runtime *runtime);

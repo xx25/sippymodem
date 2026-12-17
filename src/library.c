@@ -12,6 +12,7 @@
 #include "sip_uri.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #ifndef _WIN32
 #include <poll.h>
 #endif
@@ -172,6 +173,23 @@ static void log_event(struct sippymodem_line *line, enum sippymodem_event_type t
 		log_line(line, level, "disconnected origin=%s cause=%u reason=%s",
 			status->disconnect_local ? "local" : "remote", status->disconnect_cause,
 			status->disconnect_reason);
+		struct modem_host_receive_lead lead;
+		if (modem_host_receive_lead(line_host(line), &lead)) {
+			const double ms = MEDIA_SAMPLE_RATE / 1000.0;
+			char minimum[24] = "none", tail[32] = "";
+			if (lead.cycles != 0)
+				snprintf(minimum, sizeof(minimum), "%.1f", lead.minimum_samples / ms);
+			if (lead.tail_open)
+				snprintf(tail, sizeof(tail), " tail_ms=%.1f", lead.tail_samples / ms);
+			/* "diag " keeps it out of the mailer's call report. */
+			log_line(line, SIPPYMODEM_LOG_INFO,
+				"diag rx-lead target_ms=%.1f min_ms=%s cycles=%" PRIu64
+				" below5=%" PRIu64 " below10=%" PRIu64 " below20=%" PRIu64
+				" below40=%" PRIu64 " concealed_ms=%.1f late_ms=%.1f%s",
+				lead.target_samples / ms, minimum, lead.cycles,
+				lead.below[0], lead.below[1], lead.below[2], lead.below[3],
+				lead.concealed_samples / ms, lead.late_samples / ms, tail);
+		}
 	} else {
 		log_line(line, SIPPYMODEM_LOG_INFO,
 			"%s phase=%u sip=%u ready=%u carrier=%u mode=%u modulation=%u tx=%u rx=%u tx-baud=%.6g rx-baud=%.6g ec=%u compression=%u",
@@ -335,6 +353,7 @@ static bool admit(void *context)
 static void begin_call(struct sippymodem_line *line)
 {
 	line->status.generation++;
+	modem_host_reset_receive_lead(line_host(line));
 	line->media_deadline = 0;
 	line->finish_requested = false;
 	line->finish_pending = 1;

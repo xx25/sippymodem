@@ -587,6 +587,32 @@ static bool test_owned_loopback(void)
 		disconnected_logged |= strncmp(logs[i].text, "disconnected ", 13) == 0;
 	}
 	EXPECT(new_generation_logged && disconnected_logged);
+	/* Each answered call reports its receive lead right after its
+	 * disconnect, as a diag line (kept out of the mailer's call report). */
+	size_t lead_lines = 0;
+	uint64_t lead_generation = 0;
+	for (size_t i = 0; i < log_count; ++i) {
+		double target_ms, minimum_ms;
+		unsigned long long cycles;
+		EXPECT(strncmp(logs[i].text, "rx-lead", 7) != 0);
+		if (strncmp(logs[i].text, "diag rx-lead ", 13) != 0)
+			continue;
+		CHECK(i > 0 && logs[i - 1].generation == logs[i].generation &&
+		      strncmp(logs[i - 1].text, "disconnected ", 13) == 0 &&
+		      sscanf(logs[i].text, "diag rx-lead target_ms=%lf min_ms=%lf cycles=%llu",
+			     &target_ms, &minimum_ms, &cycles) == 3 &&
+		      target_ms == 80.0 && minimum_ms >= 0.0 &&
+		      cycles > 0 && strstr(logs[i].text, " below40=") != NULL &&
+		      strstr(logs[i].text, " concealed_ms=") != NULL &&
+		      strstr(logs[i].text, " late_ms=") != NULL,
+		      "malformed receive-lead line: %s", logs[i].text);
+		/* One line per call; the ring may have dropped the older one. */
+		EXPECT(logs[i].generation != lead_generation);
+		lead_generation = logs[i].generation;
+		++lead_lines;
+	}
+	/* The newest call is never the one the ring dropped. */
+	EXPECT(lead_lines >= 1 && lead_generation == reconnected.generation);
 	/* Excess coarse events fail explicitly, while terminal events survive. */
 	for (unsigned int index = 0; index < 150; ++index)
 		EXPECT(sippymodem_set_dte_mode(other_caller, other_generation,
