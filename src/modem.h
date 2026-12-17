@@ -350,6 +350,10 @@ struct modem_diag {
 	/* Splice guards this call, and those that handed the link to a retrain;
 	 * peer probes after them, and those the peer left unanswered. */
 	unsigned splices, splice_fails, probes, probe_silent;
+	/* Receive timelines put back after a cut in what we receive. */
+	unsigned rx_cuts;
+	/* The last of them in samples, positive for repeated audio. */
+	int rx_cut_shift;
 	uint8_t next_new_ns;
 	uint8_t xids_logged;
 	bool training, linked, ever_linked, rx_seen, in_gap, in_t403, ended;
@@ -721,7 +725,11 @@ extern int modem_reframe(struct modem *m, enum modem_reframe_direction direction
 /* Established framed data only. An erased interval publishes no payload,
  * preserves TX/LAPM/compression and advances the ordinary receive bit clock. */
 extern bool modem_accepts_erased_bits(const struct modem *m);
+/* Error-controlled framing is being received, established or not. */
+extern bool modem_receives_hdlc(const struct modem *m);
 extern bool modem_put_erasure_bits(struct modem *m, int bits);
+/* The bits that follow do not continue the frame in progress. */
+extern void modem_drop_partial_frame(struct modem *m);
 extern int modem_hdlc_discard_partial_receive(struct modem *m);
 
 extern int  modem_ec_init(struct modem *m);

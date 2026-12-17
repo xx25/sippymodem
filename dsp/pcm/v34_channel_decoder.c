@@ -171,6 +171,7 @@ enum v34_channel_decoder_result v34_channel_decoder_advance_owned(
 	double previous_metric[V34_MAX_TRELLIS_STATES];
 	uint8_t previous_index;
 	uint8_t previous_intervals;
+	double previous_growth;
 	struct v34_survivor_decision generated_current;
 	struct v34_survivor_decision traceback;
 	struct v34_decided_4d_interval generated_decided;
@@ -181,6 +182,7 @@ enum v34_channel_decoder_result v34_channel_decoder_advance_owned(
 	 * succeeds; the other traceback slots and configuration never change. */
 	previous_index = decoder->survivor.path_index;
 	previous_intervals = decoder->survivor.path_intervals;
+	previous_growth = decoder->survivor.growth;
 	memcpy(&previous_step, &decoder->survivor.path[previous_index],
 	       sizeof(previous_step));
 	memcpy(previous_metric, decoder->survivor.path_metric,
@@ -205,6 +207,8 @@ enum v34_channel_decoder_result v34_channel_decoder_advance_owned(
 			       sizeof(previous_metric));
 			decoder->survivor.path_index = previous_index;
 			decoder->survivor.path_intervals = previous_intervals;
+			decoder->survivor.growth = previous_growth;
+			decoder->survivor.growth_intervals--;
 			return path_result(result);
 		}
 	}

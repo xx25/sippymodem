@@ -8,11 +8,13 @@
 #include "datapump_timing.h"
 #include "memory_region.h"
 #include "modem.h"
+#include "sample_math.h"
 #include "training_session.h"
 #include "v8_datapump.h"
 #include "v34_call.h"
 #include "v34_data_quality.h"
 #include "v34_profile.h"
+#include "v34_timeline_repair.h"
 #include "v90_datapump.h"
 
 #include <inttypes.h>
@@ -184,6 +186,8 @@ struct splice_watch {
 	uint32_t confirm_samples;
 	uint32_t cooldown;
 	bool armed;
+	/* A jump was confirmed on this sample, guarded or not. */
+	bool jumped;
 	/* The carrier from before the trigger armed. */
 	bool carrier_saved;
 	struct v34_adaptive_equalizer_carrier_state carrier;
@@ -211,6 +215,9 @@ struct v34_datapump {
 	struct dp dp;
 	struct splice_guard splice_guard;
 	struct splice_watch splice_watch;
+	struct v34_timeline_repair timeline;
+	/* The trials voided a running peer probe: probe again after them. */
+	bool timeline_probe_owed;
 	struct v34_call call;
 	struct v34_data_quality data_quality;
 	struct training_session training;
@@ -581,6 +588,7 @@ static struct dp *create_v34(
 			}
 		}
 	}
+	v34_timeline_repair_reset(&datapump->timeline);
 	datapump->carrier_power_floor = DATAPUMP_MIN_QAM_LINE_POWER;
 	datapump->caller = role == V34_CALLING_STATION;
 	datapump->rate_mask = rate_mask;
@@ -1167,6 +1175,7 @@ static bool splice_watch_sample(struct v34_datapump *datapump)
 	struct v34_adaptive_equalizer *equalizer = splice_guard_equalizer(datapump);
 	const struct v34_adaptive_equalizer_quality *quality = &equalizer->quality;
 
+	watch->jumped = false;
 	/* Leave the averages time to describe a new receiver epoch. */
 	if (!splice_guard_line_usable(datapump)) {
 		if (watch->cooldown < SPLICE_GUARD_COOLDOWN_SAMPLES)
@@ -1191,12 +1200,10 @@ static bool splice_watch_sample(struct v34_datapump *datapump)
 		watch->state = SPLICE_WATCH_NOT_READY;
 		return false;
 	}
-	if (pcm_host_echo_active_delay_owned(&datapump->call.echo,
-		    PCM_HOST_ECHO_FILTER_DATA) == 0u) {
-		watch->armed = false;
-		watch->state = SPLICE_WATCH_NO_ECHO;
-		return false;
-	}
+	/* Nothing for the guard to move, but a jump may still be a cut in what
+	 * we receive, which the timeline trials look for. */
+	bool echoless = pcm_host_echo_active_delay_owned(&datapump->call.echo,
+		PCM_HOST_ECHO_FILTER_DATA) == 0u;
 	/* Approximate: a peak older than the window gives way to the present. */
 	uint64_t scale = quality->slow_error_q16 >> 8;
 	uint64_t ratio = quality->fast_error_q16 / (scale != 0u ? scale : 1u);
@@ -1208,7 +1215,8 @@ static bool splice_watch_sample(struct v34_datapump *datapump)
 		watch->peak_clock = watch->clock;
 	}
 	bool high = splice_guard_error_high(quality->fast_error_q16, equalizer);
-	watch->state = watch->armed ? SPLICE_WATCH_ARMED : SPLICE_WATCH_IDLE;
+	watch->state = echoless ? SPLICE_WATCH_NO_ECHO :
+		watch->armed ? SPLICE_WATCH_ARMED : SPLICE_WATCH_IDLE;
 	if (!watch->armed) {
 		if (!high)
 			return false;
@@ -1236,7 +1244,8 @@ static bool splice_watch_sample(struct v34_datapump *datapump)
 		       equalizer);
 	if (!confirmed)
 		++watch->rejects;
-	return confirmed;
+	watch->jumped = confirmed;
+	return confirmed && !echoless;
 }
 
 /* Why no guard ran before a retrain: what the watch saw, and its state. */
@@ -1385,6 +1394,176 @@ static enum splice_guard_action splice_guard_sample(
 	return splice_guard_next_test(datapump);
 }
 
+/* The received sample less our echo, for each place it may have moved to. */
+static void timeline_inputs(const struct v34_datapump *datapump, int16_t received,
+	int16_t input[V34_TIMELINE_TRIALS])
+{
+	for (uint8_t index = 0; index < V34_TIMELINE_TRIALS; ++index) {
+		int64_t delay = (int64_t)datapump->timeline.echo_delay +
+			v34_timeline_trial_shift(index);
+		double echo = 0.0;
+
+		if (datapump->timeline.echo_delay == 0u || delay <= 0 ||
+		    pcm_host_echo_project_owned(&datapump->call.echo,
+			    (uint32_t)delay, &echo) != PCM_HOST_ECHO_OK)
+			echo = 0.0;
+		input[index] = sample_round_s16((double)received - echo);
+	}
+}
+
+/* Put the winning trial in the receiver's place, our echo where its cut left
+ * it, and start every watcher of the old receiver afresh. */
+static bool timeline_adopt(struct v34_datapump *datapump)
+{
+	struct v34_phase34_receiver *receive = &datapump->call.state.phase4.receive;
+	struct pcm_host_echo *echo = &datapump->call.echo;
+	struct splice_watch *watch = &datapump->splice_watch;
+	int shift, echo_shift;
+	const struct v34_phase34_receiver *winner =
+		v34_timeline_repair_winner(&datapump->timeline, &shift, &echo_shift);
+	/* The supervisor's view of the clock, which outlives the receiver. */
+	bool frozen = datapump->data_quality.timing_frozen;
+
+	/* Give the winner the echo it was tried with, wherever the guard or the
+	 * tracker have left ours. Only a move resumes a model suspended since.
+	 * Refused, the echo stays wrong, which is the splice guard's case. */
+	if (datapump->timeline.echo_delay != 0u) {
+		uint32_t delay = (uint32_t)((int64_t)datapump->timeline.echo_delay + echo_shift);
+
+		if (pcm_host_echo_active_delay_owned(echo, PCM_HOST_ECHO_FILTER_DATA) != delay) {
+			if (pcm_host_echo_active_delay_owned(echo, PCM_HOST_ECHO_FILTER) == delay)
+				(void)pcm_host_echo_position_delay(echo, delay + 1u);
+			(void)pcm_host_echo_position_delay(echo, delay);
+		}
+	}
+	*receive = *winner;
+	v34_echo_timing_reset(&datapump->call.echo_timing);
+	/* The new receiver is free of whatever the guard held. */
+	if (datapump->splice_guard.state != SPLICE_GUARD_IDLE) {
+		modem_diag_splice(datapump->dp.modem, false);
+		modem_diag(datapump->dp.modem, "splice-superseded ms=%u",
+			(unsigned)(datapump->splice_guard.elapsed * 1000u / MODEM_RATE));
+	}
+	datapump->splice_guard.state = SPLICE_GUARD_IDLE;
+	watch->retrain_due = false;
+	/* An echo that moved by more than what we receive shows a cut toward the
+	 * peer, which may have lost us: ask, as the guard does.
+	 * A poll under way began while we could not hear its answer. */
+	bool polling = modem_ec_cancel_peer_probe(datapump->dp.modem);
+	if (polling || watch->probe_owed || datapump->timeline_probe_owed ||
+	    echo_shift != shift)
+		(void)modem_ec_probe_peer(datapump->dp.modem,
+			datapump->call.round_trip_delay_samples);
+	watch->probe_owed = false;
+	datapump->timeline_probe_owed = false;
+	watch->armed = false;
+	watch->taps.refreshes = 0;
+	watch->cooldown = SPLICE_GUARD_COOLDOWN_SAMPLES;
+	/* The frame in progress mixes both receivers' bits. */
+	modem_drop_partial_frame(datapump->dp.modem);
+	return pcm_host_echo_reset_timing(echo) == PCM_HOST_ECHO_OK &&
+	       v34_phase34_receiver_set_data_timing_frozen(receive, frozen) ==
+		       V34_PHASE34_RECEIVER_OK &&
+	       v34_data_quality_resume(&datapump->data_quality,
+		       &receive->line.equalizer.quality) == V34_DATA_QUALITY_OK;
+}
+
+static bool timeline_line_online(const struct v34_datapump *datapump)
+{
+	return training_session_is_online(&datapump->training) &&
+	       datapump->call.stage == V34_CALL_PHASE4 &&
+	       datapump->call.state.phase4.receive.stage == V34_PHASE34_RECEIVER_DATA;
+}
+
+/* One received sample, before the call consumes it. */
+static bool timeline_sample(struct v34_datapump *datapump, int16_t received)
+{
+	struct v34_timeline_repair *repair = &datapump->timeline;
+	int16_t input[V34_TIMELINE_TRIALS];
+
+	if (!modem_receives_hdlc(datapump->dp.modem) || !timeline_line_online(datapump)) {
+		datapump->timeline_probe_owed = false;
+		v34_timeline_repair_reset(repair);
+		return true;
+	}
+	if (datapump->call.state.phase4.receive.data_erasure) {
+		if (v34_timeline_repair_skip(repair))
+			modem_diag(datapump->dp.modem, "rx-cut-unresolved loss=1");
+		datapump->timeline_probe_owed = false;
+		return true;
+	}
+	bool running = v34_timeline_repair_is_running(repair);
+	if (running)
+		timeline_inputs(datapump, received, input);
+	bool suspected = datapump->splice_watch.jumped;
+
+	datapump->splice_watch.jumped = false;
+	enum v34_timeline_event event = v34_timeline_repair_sample(repair,
+		&datapump->call.state.phase4.receive,
+		pcm_host_echo_active_delay_owned(&datapump->call.echo, PCM_HOST_ECHO_FILTER_DATA),
+		suspected, datapump->splice_guard.state == SPLICE_GUARD_IDLE,
+		running ? input : NULL);
+	uint32_t ms = (uint32_t)((repair->clock - repair->started) * 1000u / MODEM_RATE);
+
+	switch (event) {
+	case V34_TIMELINE_NONE:
+		return true;
+	case V34_TIMELINE_STARTED:
+		/* An answer may be lost on us now, which says nothing of the peer.
+		 * A try repeated at once keeps what the first one owes. */
+		if (modem_ec_cancel_peer_probe(datapump->dp.modem))
+			datapump->timeline_probe_owed = true;
+		modem_diag(datapump->dp.modem, "rx-cut-trial silent_ms=%u echo_delay=%u guard=%u",
+			(unsigned)((repair->clock - repair->last_good) * 1000u / MODEM_RATE),
+			repair->echo_delay,
+			datapump->splice_guard.state != SPLICE_GUARD_IDLE);
+		return true;
+	case V34_TIMELINE_REPAIRED:
+		datapump->dp.modem->diag.rx_cuts++;
+		datapump->dp.modem->diag.rx_cut_shift = v34_timeline_trial_shift(repair->winner);
+		modem_diag(datapump->dp.modem,
+			"rx-cut-repair shift=%+d echo=%+d ms=%u good=%u bad=%u",
+			v34_timeline_trial_shift(repair->winner) * 1000 / MODEM_RATE,
+			v34_timeline_trial_shift(repair->trial[repair->winner].echo) *
+				1000 / MODEM_RATE, ms,
+			repair->trial[repair->winner].evidence.good,
+			repair->trial[repair->winner].evidence.bad);
+		return timeline_adopt(datapump);
+	case V34_TIMELINE_RECOVERED:
+		modem_diag(datapump->dp.modem, "rx-cut-recovered ms=%u", ms);
+		if (datapump->timeline_probe_owed &&
+		    datapump->splice_guard.state != SPLICE_GUARD_IDLE)
+			datapump->splice_watch.probe_owed = true;
+		else if (datapump->timeline_probe_owed)
+			(void)modem_ec_probe_peer(datapump->dp.modem,
+				datapump->call.round_trip_delay_samples);
+		datapump->timeline_probe_owed = false;
+		return true;
+	case V34_TIMELINE_UNRESOLVED: {
+		/* An unanswered poll proves nothing on a line still broken. */
+		if (repair->measured_echo == 0u)
+			datapump->timeline_probe_owed = false;
+		double growth = 0.0;
+		uint8_t leader = v34_timeline_repair_leader(repair, &growth);
+
+		if (leader == V34_TIMELINE_TRIALS) {
+			modem_diag(datapump->dp.modem, "rx-cut-unresolved ms=%u", ms);
+			return true;
+		}
+		const struct v34_timeline_trial *trial = &repair->trial[leader];
+		modem_diag(datapump->dp.modem,
+			"rx-cut-unresolved ms=%u best=%+d echo=%+d good=%u bad=%u growth=%.3f live_good=%u live_bad=%u",
+			ms, v34_timeline_trial_shift(leader) * 1000 / MODEM_RATE,
+			v34_timeline_trial_shift(trial->echo) * 1000 / MODEM_RATE,
+			trial->evidence.good, trial->evidence.bad, growth,
+			repair->live.good - repair->live_good_from,
+			repair->live.bad - repair->live_bad_from);
+		return true;
+	}
+	}
+	return false;
+}
+
 static bool set_data_erasure(
 	struct v34_datapump *datapump, bool erasure)
 {
@@ -1516,6 +1695,14 @@ static int process_v34(
 				return DPSTAT_ERROR;
 			}
 		}
+		if (!timeline_sample(datapump, receive[index])) {
+			fail_training(datapump);
+			memset(transmit, 0, (size_t)count * sizeof(*transmit));
+			return DPSTAT_ERROR;
+		}
+		/* A repair ends the guard, and its frames are good. */
+		if (datapump->splice_guard.state == SPLICE_GUARD_IDLE)
+			guard_erases = false;
 		enum v34_call_result result = v34_call_sample(
 			&datapump->call, receive[index], source_mapping_frame,
 			datapump, &transmit[index], &observation, &received);
@@ -1580,6 +1767,8 @@ static int process_v34(
 			(observation.events.phase4 &
 			 V34_PHASE4_EXCHANGE_EVENT_MAPPING_FRAME_RECEIVED) != 0 &&
 			!carrier_erased;
+		if (frame_received && received.primary_bit_count <= V34_MAX_MAPPING_FRAME_BITS)
+			v34_timeline_repair_observe(&datapump->timeline, &received);
 		/* Under the guard a frame is discarded as erased; if the framer
 		 * cannot take that, it gets the decisions as before. */
 		bool frame_erased = frame_received && guard_erases &&

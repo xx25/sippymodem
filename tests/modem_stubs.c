@@ -113,6 +113,17 @@ bool modem_accepts_erased_bits(const struct modem *modem)
 	return false;
 }
 
+void modem_drop_partial_frame(struct modem *modem)
+{
+	(void)modem;
+}
+
+bool modem_receives_hdlc(const struct modem *modem)
+{
+	(void)modem;
+	return false;
+}
+
 bool modem_put_erasure_bits(struct modem *modem, int bits)
 {
 	(void)modem;

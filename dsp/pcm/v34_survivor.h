@@ -42,6 +42,10 @@ struct v34_survivor {
 	enum v34_trellis_selection selection;
 	uint8_t path_index;
 	uint8_t path_intervals;
+	/* What normalizing took off the best path, over growth_intervals 4-D
+	 * intervals: how badly the received points fit any legal sequence. */
+	double growth;
+	uint64_t growth_intervals;
 };
 
 bool v34_survivor_decision_is_valid(

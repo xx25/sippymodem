@@ -5783,6 +5783,14 @@ enum v34_splice_kind {
 	/* Noise bursts at +0, +1.0 and +2.6 s, then an echo move at +3.8 s:
 	 * guards that fixed nothing must not delay the one that does. */
 	V34_SPLICE_TRAIN,
+	/* As FORWARD, but the far receiver's cut is 10 samples longer, which no
+	 * whole-block repair fits: it stays deaf, as many peers do. */
+	V34_SPLICE_DEAFEN,
+	/* A cut in what we receive that leaves our echo where it was. */
+	V34_SPLICE_FAR_ONLY,
+	/* Our echo moves, and again 0.4 s later, when the splice guard's restore
+	 * point is already spoilt: seen on 2026-12-17. */
+	V34_SPLICE_ECHO_TWICE,
 };
 
 enum { V34_SPLICE_RING = 8192 };
@@ -5792,7 +5800,7 @@ struct v34_splice_channel {
 	int16_t theirs[V34_SPLICE_RING];
 	int16_t echo_source[V34_SPLICE_RING];
 	uint64_t clock;
-	int forward, reverse, echo_extra, hybrid;
+	int forward, reverse, echo_extra, hybrid, far_extra;
 	int echo_gain_q15;
 	int far_gain_q15;
 	/* The far signal through a Hilbert pair, rotated by this angle. */
@@ -5800,6 +5808,9 @@ struct v34_splice_channel {
 	double rotate_cos, rotate_sin;
 	unsigned burst_samples;
 	uint32_t noise;
+	/* Steady noise on what we receive: peak amplitude, uniform. */
+	int32_t floor;
+	uint32_t floor_state;
 };
 
 static int16_t splice_ring(const int16_t *ring, uint64_t clock, int delay)
@@ -5839,7 +5850,7 @@ static bool splice_deliver(struct v34_splice_channel *ch,
 		uint64_t n = ch->clock++;
 		ch->ours[n % V34_SPLICE_RING] = decode_codeword(law, answerer->transmit_codewords[i]);
 		ch->theirs[n % V34_SPLICE_RING] = decode_codeword(law, caller->transmit_codewords[i]);
-		int16_t far_rx = splice_ring(ch->ours, n, ch->forward);
+		int16_t far_rx = splice_ring(ch->ours, n, ch->forward + ch->far_extra);
 		ch->echo_source[n % V34_SPLICE_RING] =
 			splice_ring(ch->ours, n, ch->forward + ch->echo_extra);
 		int32_t ours_rx = (int32_t)lrint(splice_far_sample(ch, n)) * ch->far_gain_q15 / 32768 +
@@ -5849,6 +5860,11 @@ static bool splice_deliver(struct v34_splice_channel *ch,
 			ch->burst_samples--;
 			ch->noise = ch->noise * 1664525u + 1013904223u;
 			ours_rx += (int32_t)(ch->noise >> 20) - 2048;
+		}
+		if (ch->floor != 0) {
+			ch->floor_state = ch->floor_state * 1664525u + 1013904223u;
+			ours_rx += (int32_t)((ch->floor_state >> 16) % (2u * (uint32_t)ch->floor + 1u)) -
+				ch->floor;
 		}
 		if (ours_rx > INT16_MAX) ours_rx = INT16_MAX;
 		if (ours_rx < INT16_MIN) ours_rx = INT16_MIN;
@@ -5883,6 +5899,9 @@ struct v34_splice_result {
 	/* The longest stall after the step: data to us, data to the far end. */
 	unsigned outage_ms, outage_far_ms;
 	unsigned retrains_us, retrains_far, splices, splice_fails, probe_silent;
+	unsigned rx_cuts_us, rx_cuts_far;
+	int rx_cut_shift;
+	bool stepped;
 	/* Bytes that arrived out of their stream, per direction (to us, to far). */
 	unsigned long corrupt_us, corrupt_far;
 	uint64_t arrived_us, arrived_far;
@@ -5909,7 +5928,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	struct integration_endpoint *caller_endpoint,
 	struct integration_endpoint *answerer_endpoint)
 {
-	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train" };
+	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train", "deafen", "far-only", "echo-twice" };
 	const enum media_codec codec = MEDIA_CODEC_PCMA;
 #define caller (*caller_endpoint)
 #define answerer (*answerer_endpoint)
@@ -5920,6 +5939,8 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	ch.hybrid = 104;
 	ch.echo_gain_q15 = (int)(pow(10.0, echo_db / 20.0) * 32768.0 + 0.5);
 	ch.far_gain_q15 = 32768;
+	const char *floor_text = getenv("V34_SPLICE_FLOOR");
+	ch.floor = floor_text != NULL ? atoi(floor_text) : 0;
 	if (kind == V34_SPLICE_PHASE) {
 		/* Same path delay before and after the hit: the filter adds its
 		 * half-length, the channel gives it back. */
@@ -5945,6 +5966,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	unsigned long got_us[64] = { 0 }, got_far[64] = { 0 };
 	/* The longest stall after the step, per direction (to us, to far). */
 	unsigned zero_run[2] = { 0 }, longest_zero[2] = { 0 };
+	bool stepped = false;
 	uint64_t sent[2] = { 0 }, arrived[2] = { 0 };
 	unsigned long corrupt[2] = { 0 };
 	bool locked[2] = { false, false };
@@ -5960,7 +5982,10 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 			caller.output_count = answerer.output_count = 0;
 			if (modem_is_online(caller.modem, DP_V34) && modem_is_online(answerer.modem, DP_V34)) {
 				connected = frame;
-				step_frame = frame + 10u * FPS;
+				const char *later = getenv("V34_SPLICE_LATER_FRAMES");
+
+				step_frame = frame + 10u * FPS +
+					(later != NULL ? (unsigned)atoi(later) : 0u);
 				total = step_frame + tail_seconds * FPS;
 				fprintf(stderr, "[ SPLICE ] %s %+d connected at %.1f s rates %d/%d\n",
 					names[kind], step, frame / (double)FPS,
@@ -6018,11 +6043,17 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 			else if (after == FPS * 19u / 5u)
 				ch.echo_extra += step;
 		}
+		if (kind == V34_SPLICE_ECHO_TWICE && frame == step_frame + FPS * 2u / 5u)
+			ch.echo_extra += step;
 		if (frame == step_frame) {
+			stepped = true;
 			fprintf(stderr, "[ SPLICE ] step at +%u s\n", (frame - connected) / FPS);
 			switch (kind) {
-			case V34_SPLICE_ECHO_ONLY: ch.echo_extra += step; break;
+			case V34_SPLICE_ECHO_ONLY:
+			case V34_SPLICE_ECHO_TWICE: ch.echo_extra += step; break;
+			case V34_SPLICE_FAR_ONLY: ch.reverse += step; ch.hybrid -= step; break;
 			case V34_SPLICE_FORWARD: ch.forward += step; break;
+			case V34_SPLICE_DEAFEN: ch.forward += step; ch.far_extra = 10; break;
 			case V34_SPLICE_REVERSE: ch.reverse += step; break;
 			case V34_SPLICE_BURST:
 			case V34_SPLICE_TRAIN: ch.burst_samples = 160; break;
@@ -6060,6 +6091,10 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 		.splices = answerer.modem->diag.splices,
 		.splice_fails = answerer.modem->diag.splice_fails,
 		.probe_silent = answerer.modem->diag.probe_silent,
+		.rx_cuts_us = answerer.modem->diag.rx_cuts,
+		.rx_cuts_far = caller.modem->diag.rx_cuts,
+		.rx_cut_shift = answerer.modem->diag.rx_cut_shift,
+		.stepped = stepped,
 		.corrupt_us = corrupt[0],
 		.corrupt_far = corrupt[1],
 		.arrived_us = arrived[0],
@@ -6070,10 +6105,10 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 			modem_is_online(caller.modem, DP_V34),
 	};
 	fprintf(stderr, "\n[ SPLICE ] %s %+d echo %.1f dB outage_ms=%u/%u retrains us=%u far=%u "
-		"splices=%u fails=%u online=%d arrived %" PRIu64 "/%" PRIu64 " corrupt %lu/%lu\n",
+		"splices=%u fails=%u rx_cuts=%u/%u online=%d arrived %" PRIu64 "/%" PRIu64 " corrupt %lu/%lu\n",
 		names[kind], step, echo_db, out->outage_ms, out->outage_far_ms,
 		out->retrains_us, out->retrains_far,
-		out->splices, out->splice_fails, out->online, out->arrived_us, out->arrived_far,
+		out->splices, out->splice_fails, out->rx_cuts_us, out->rx_cuts_far, out->online, out->arrived_us, out->arrived_far,
 		out->corrupt_us, out->corrupt_far);
 	return true;
 #undef caller
@@ -6119,14 +6154,13 @@ static bool run_v34_splice_study(void)
 		}
 	}
 	unsigned ran = 0;
-	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_TRAIN; ++kind) {
-		if (kinds[0] != '\0' && !strchr(kinds, '0' + kind))
+	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_ECHO_TWICE; ++kind) {
+		if (kinds[0] != '\0' && !strchr(kinds, kind < 10 ? '0' + kind : 'a' + kind - 10))
 			continue;
 		ran++;
 		for (unsigned i = 0; i < step_count; ++i) {
 			if ((kind == V34_SPLICE_NONE ||
-			     (kind >= V34_SPLICE_BURST && kind != V34_SPLICE_PHASE &&
-			      kind != V34_SPLICE_TRAIN)) && i)
+			     (kind >= V34_SPLICE_BURST && kind < V34_SPLICE_PHASE)) && i)
 				continue;
 			struct v34_splice_result result;
 			if (!run_v34_splice_case((enum v34_splice_kind)kind, steps[i], command,
@@ -6134,7 +6168,7 @@ static bool run_v34_splice_study(void)
 				return false;
 		}
 	}
-	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-8)", kinds);
+	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-9, a, b)", kinds);
 	return true;
 }
 
@@ -6145,9 +6179,8 @@ static bool run_v34_splice_study(void)
 static bool run_v34_splice_suite(void)
 {
 	/* Our receiver's recovery from its own echo moving, and from small
-	 * carrier phase hits the guard must hand back rather than retrain on. A
-	 * splice that moves the far receiver's timing, or our own receive
-	 * timeline, still retrains: no case here covers it. Whether a phase hit
+	 * carrier phase hits the guard must hand back rather than retrain on.
+	 * Cuts in what we receive follow below. Whether a phase hit
 	 * retrains also turns on the symbol it lands on: 11 to 18 cells of a
 	 * 30-cell sweep (5, 10 and 15 degrees, echo -14 to -28 dB) did with the
 	 * call starting at three different moments. The phase cases here are
@@ -6195,12 +6228,57 @@ static bool run_v34_splice_suite(void)
 		      result.splice_fails, result.outage_ms, result.outage_far_ms,
 		      result.corrupt_us, result.corrupt_far);
 	}
+	/* A cut in what we receive: the trials must find its length, with and
+	 * without an echo to go by, at rates where it leaves the symbols in step
+	 * and where it does not. The last two are no such cut, at rates where a
+	 * wrong answer decodes frames for up to 160 ms, and once got one. */
+	static const struct {
+		const char *ms;
+		enum v34_splice_kind kind;
+		int step;
+		double echo_db;
+		/* Repairs expected, or UINT_MAX where the guard may come first. */
+		unsigned rx_cuts;
+	} cuts[] = {
+		{ "AT+MS=34,0,2400,33600\r", V34_SPLICE_REVERSE, 80, -16.5, 1 },
+		{ "AT+V34B=2400;+MS=34,0,2400,33600\r", V34_SPLICE_REVERSE, -160, -16.5, 1 },
+		{ "AT+V34B=2743;+MS=34,0,2400,33600\r", V34_SPLICE_REVERSE, 240, -60.0, 1 },
+		{ "AT+V34B=2800;+MS=34,0,2400,33600\r", V34_SPLICE_REVERSE, -320, -16.5, 1 },
+		{ "AT+V34B=3000;+MS=34,0,2400,33600\r", V34_SPLICE_REVERSE, -80, -60.0, 1 },
+		{ "AT+V34B=3200;+MS=34,0,2400,33600\r", V34_SPLICE_REVERSE, 160, -24.0, 1 },
+		{ "AT+MS=34,0,2400,33600\r", V34_SPLICE_FAR_ONLY, 80, -16.5, 1 },
+		{ "AT+MS=34,0,2400,33600\r", V34_SPLICE_ECHO_TWICE, 80, -16.5, UINT_MAX },
+		{ "AT+V34B=2400;+MS=34,0,2400,33600\r", V34_SPLICE_ECHO_ONLY, -160, -16.5, 0 },
+		{ "AT+V34B=3200;+MS=34,0,2400,33600\r", V34_SPLICE_PHASE, 10, -60.0, 0 },
+	};
+	for (unsigned i = 0; i < ARRAY_LENGTH(cuts); ++i) {
+		struct v34_splice_result cut;
+
+		if (!run_v34_splice_case(cuts[i].kind, cuts[i].step, cuts[i].ms,
+				cuts[i].echo_db, 5u, &cut))
+			return false;
+		/* A phase hit may retrain, as it would without the trials. */
+		CHECK(cut.online &&
+		      (cuts[i].kind == V34_SPLICE_PHASE ||
+		       (cut.retrains_us == 0 && cut.retrains_far == 0)) &&
+		      cut.stepped && cut.rx_cuts_far == 0 &&
+		      (cuts[i].rx_cuts == UINT_MAX || cut.rx_cuts_us == cuts[i].rx_cuts) &&
+		      (cuts[i].rx_cuts != 1 || cut.rx_cut_shift == cuts[i].step) &&
+		      cut.outage_ms <= 4000u && cut.outage_far_ms <= 4000u &&
+		      cut.corrupt_us == 0 && cut.corrupt_far == 0 &&
+		      cut.locked_us && cut.locked_far,
+		      "cut case %u: online=%d retrains %u/%u rx_cuts=%u/%u outage %u/%u ms corrupt %lu/%lu",
+		      i, cut.online, cut.retrains_us, cut.retrains_far, cut.rx_cuts_us,
+		      cut.rx_cuts_far, cut.outage_ms, cut.outage_far_ms, cut.corrupt_us,
+		      cut.corrupt_far);
+	}
+	fprintf(stderr, "[       OK ] V.34 data mode puts its receive timeline back after a cut\n");
 	/* A splice toward the far end moves our echo and deafens the far
 	 * receiver: ours recovers, the far one does not. The unanswered poll
 	 * retrains at once; waiting for the far supervisor's own retrain took
 	 * 12.2 s here. */
 	struct v34_splice_result result;
-	if (!run_v34_splice_case(V34_SPLICE_FORWARD, 160, "AT+MS=34,0,2400,33600\r",
+	if (!run_v34_splice_case(V34_SPLICE_DEAFEN, 160, "AT+MS=34,0,2400,33600\r",
 			-16.5, 12u, &result))
 		return false;
 	CHECK(result.online && result.retrains_us == 1 && result.retrains_far == 1 &&

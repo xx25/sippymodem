@@ -5442,6 +5442,10 @@ $(BUILD_DIR)/v34_echo_timing.o: \
 	$(DSP_PCM_SOURCE_DIR)/v34_echo_timing.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
+$(BUILD_DIR)/v34_timeline_repair.o: \
+	$(DSP_PCM_SOURCE_DIR)/v34_timeline_repair.c | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
+
 $(BUILD_DIR)/v34_rate_profile.o: \
 	$(DSP_PCM_SOURCE_DIR)/v34_rate_profile.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<

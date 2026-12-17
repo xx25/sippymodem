@@ -139,7 +139,7 @@ static bool select_paths(
 	const struct v34_survivor *survivor,
 	const struct v34_branch_set *branches,
 	double next_metric[V34_MAX_TRELLIS_STATES],
-	struct v34_survivor_traceback_step *step)
+	struct v34_survivor_traceback_step *step, double *growth)
 {
 	uint8_t state_count = v34_trellis_state_count(survivor->selection);
 	double minimum = DBL_MAX;
@@ -188,6 +188,7 @@ static bool select_paths(
 		if (next_metric[state] != DBL_MAX)
 			next_metric[state] -= minimum;
 	}
+	*growth = minimum;
 	return true;
 }
 
@@ -249,6 +250,7 @@ enum v34_survivor_result v34_survivor_advance(
 	struct v34_survivor_decision generated_current;
 	struct v34_survivor_decision generated_traceback;
 	double next_metric[V34_MAX_TRELLIS_STATES];
+	double growth;
 	uint8_t state_count;
 	uint8_t current_state;
 	uint8_t newest_index;
@@ -261,7 +263,7 @@ enum v34_survivor_result v34_survivor_advance(
 	    traceback == NULL || traceback_ready == NULL)
 		return V34_SURVIVOR_INVALID_ARGUMENT;
 	if (!select_paths(
-		    survivor, branches, next_metric, &generated_step))
+		    survivor, branches, next_metric, &generated_step, &growth))
 		return V34_SURVIVOR_NUMERIC_FAILURE;
 	state_count = v34_trellis_state_count(survivor->selection);
 	current_state = best_state(next_metric, state_count);
@@ -283,6 +285,8 @@ enum v34_survivor_result v34_survivor_advance(
 		(newest_index + 1u) %
 		V34_SURVIVOR_TRACEBACK_INTERVALS);
 	survivor->path_intervals = next_intervals;
+	survivor->growth += growth;
+	survivor->growth_intervals++;
 	*current = generated_current;
 	*traceback_ready = generated_ready;
 	if (generated_ready)

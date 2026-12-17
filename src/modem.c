@@ -575,11 +575,11 @@ static void diag_call_end(struct modem *m, bool local, const char *reason)
 		diag_link_line(m, "link-end");
 	const struct modem_link_counters *t = &d->total;
 	modem_diag(m, "end local=%d retrains=%u rx=%u fcs=%u abt=%u itx=%u retx=%u irx=%u rejr=%u rejt=%u "
-		"t401=%u t403=%u gap=%u erased_ms=%lu splices=%u splice_fails=%u probes=%u probe_silent=%u reason=%s",
+		"t401=%u t403=%u gap=%u erased_ms=%lu splices=%u splice_fails=%u probes=%u probe_silent=%u%s%.0u reason=%s",
 		local ? 1 : 0, d->retrains, t->rx_frames, t->rx_bad_fcs, t->rx_abort, t->i_tx, t->i_retx,
 		t->i_rx, t->rej_rx, t->rej_tx, t->t401, t->t403, t->gaps,
 		(unsigned long)(t->erased_samples * 1000 / MODEM_RATE), d->splices, d->splice_fails,
-		d->probes, d->probe_silent, reason ? reason : "unknown");
+		d->probes, d->probe_silent, d->rx_cuts ? " rx_cuts=" : "", d->rx_cuts, reason ? reason : "unknown");
 }
 
 void modem_note_disconnect(struct modem *m, bool local, const char *reason)
@@ -981,6 +981,17 @@ bool modem_accepts_erased_bits(const struct modem *m)
 		m->bit_timer >= 0 && (!m->bit_timer || m->bit_timer_func != NULL) &&
 		m->packer.hdlc.rx_frame != NULL && m->packer.hdlc.rx_frame->buf != NULL &&
 		m->packer.hdlc.rx_frame->size > 0;
+}
+
+bool modem_receives_hdlc(const struct modem *m)
+{
+	return m != NULL && m->cfg.ec && m->put_bits == modem_hdlc_put_bits;
+}
+
+void modem_drop_partial_frame(struct modem *m)
+{
+	if (modem_accepts_erased_bits(m))
+		(void)modem_hdlc_discard_partial_receive(m);
 }
 
 bool modem_put_erasure_bits(struct modem *m, int bits)
