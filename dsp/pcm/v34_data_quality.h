@@ -72,6 +72,39 @@ enum v34_data_quality_result v34_data_quality_select_receive_rate(
 	const struct v34_adaptive_equalizer_quality *measurement,
 	uint8_t *selected_rate_2400_bps_units);
 
+/* Diagnostics only: what one receive-rate selection compared. Thresholds and
+ * the metric are on the equalizer's error-power scale, so their ratio is a
+ * power ratio. A zero rate means "none". */
+struct v34_receive_rate_selection {
+	/* The peer's transmit symbol rate the selection was made for. */
+	enum v34_symbol_rate symbol_rate;
+	uint16_t enabled_rate_mask;
+	int16_t metric;
+	/* The threshold the selected rate was judged against: passed, unless
+	 * floor is set. */
+	int16_t selected_threshold;
+	/* The threshold of the next enabled rate above the selection, which the
+	 * metric failed; zero when the selection is the highest enabled rate at
+	 * or below the maximum. */
+	int16_t higher_threshold;
+	uint8_t maximum_rate_2400_bps_units;
+	uint8_t selected_rate_2400_bps_units;
+	uint8_t higher_rate_2400_bps_units;
+	/* The recent training window supplied the metric, not the last online
+	 * window. */
+	bool recent_window;
+	/* Every rate failed: the lowest enabled rate is the bounded fallback. */
+	bool floor;
+};
+
+/* v34_data_quality_select_receive_rate, also describing the comparison.
+ * The report is written only on success. */
+enum v34_data_quality_result v34_data_quality_select_receive_rate_report(
+	enum v34_symbol_rate symbol_rate, uint16_t enabled_rate_mask,
+	uint8_t maximum_rate_2400_bps_units,
+	const struct v34_adaptive_equalizer_quality *measurement,
+	struct v34_receive_rate_selection *report);
+
 /* Start a new data generation while retaining used automatic-retrain attempts,
  * not healthy credit. Only a subsequently completed window affects policy.
  * symbols_per_decision is 1 when measuring both symbols of each 4-D pair,

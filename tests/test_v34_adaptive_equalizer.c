@@ -1571,6 +1571,101 @@ static bool test_data_quality_policy(void)
 	      selected_rate == 1,
 	      "poor training did not retain the minimum rate: %u",
 	      selected_rate);
+	{
+		struct v34_receive_rate_selection report;
+
+		measurement.decision_metric = 49;
+		CHECK(v34_data_quality_select_receive_rate_report(
+			      V34_SYMBOL_RATE_3429, 0x3fffu, 14, &measurement,
+			      &report) == V34_DATA_QUALITY_OK &&
+		      report.selected_rate_2400_bps_units == 14 &&
+		      report.maximum_rate_2400_bps_units == 14 &&
+		      report.higher_rate_2400_bps_units == 0 &&
+		      report.higher_threshold == 0 && report.metric == 49 &&
+		      report.selected_threshold == 50 && !report.floor &&
+		      !report.recent_window,
+		      "maximum-rate report: rate=%u higher=%u thr=%d",
+		      report.selected_rate_2400_bps_units,
+		      report.higher_rate_2400_bps_units, report.selected_threshold);
+		measurement.decision_metric = 50;
+		CHECK(v34_data_quality_select_receive_rate_report(
+			      V34_SYMBOL_RATE_3429,
+			      (uint16_t)((1u << 13u) | (1u << 11u)), 14,
+			      &measurement, &report) == V34_DATA_QUALITY_OK &&
+		      report.selected_rate_2400_bps_units == 12 &&
+		      report.higher_rate_2400_bps_units == 14 &&
+		      report.higher_threshold == 50 &&
+		      report.selected_threshold > 50 && !report.floor,
+		      "step-down report: rate=%u higher=%u thr=%d/%d",
+		      report.selected_rate_2400_bps_units,
+		      report.higher_rate_2400_bps_units, report.selected_threshold,
+		      report.higher_threshold);
+		measurement.decision_metric = INT16_MAX;
+		CHECK(v34_data_quality_select_receive_rate_report(
+			      V34_SYMBOL_RATE_2400, 0x01ffu, 9, &measurement,
+			      &report) == V34_DATA_QUALITY_OK &&
+		      report.selected_rate_2400_bps_units == 1 &&
+		      report.higher_rate_2400_bps_units == 2 && report.floor &&
+		      report.enabled_rate_mask == 0x01ffu &&
+		      report.selected_threshold == 18721 &&
+		      report.selected_threshold > 0 &&
+		      report.higher_threshold == 10877,
+		      "floor report: rate=%u higher=%u floor=%d thr=%d/%d",
+		      report.selected_rate_2400_bps_units,
+		      report.higher_rate_2400_bps_units, report.floor,
+		      report.selected_threshold, report.higher_threshold);
+		CHECK(v34_data_quality_select_receive_rate_report(
+			      V34_SYMBOL_RATE_2400, 0x01ffu, 9, &measurement,
+			      NULL) == V34_DATA_QUALITY_INVALID_ARGUMENT,
+		      "a NULL report was accepted");
+		/* A full recent window supplies the metric instead of the
+		 * online one. */
+		struct v34_adaptive_equalizer_quality recent = measurement;
+		recent.decision_metric = INT16_MAX;
+		recent.recent_symbol_count = V34_ADAPTIVE_EQUALIZER_RECENT_SYMBOLS;
+		recent.recent_decision_metric = 49;
+		CHECK(v34_data_quality_select_receive_rate_report(
+			      V34_SYMBOL_RATE_3429, 0x3fffu, 14, &recent,
+			      &report) == V34_DATA_QUALITY_OK &&
+		      report.recent_window && report.metric == 49 &&
+		      report.selected_rate_2400_bps_units == 14 && !report.floor,
+		      "recent-window report: recent=%d metric=%d rate=%u",
+		      report.recent_window, report.metric,
+		      report.selected_rate_2400_bps_units);
+		/* The report and the plain selector agree everywhere, and the
+		 * plain selections match a digest taken before the report
+		 * existed (594d9310), so a change to the shared loop fails. */
+		uint64_t selection_hash = UINT64_C(14695981039346656037);
+		const int16_t metrics[] = { 0, 1, 49, 50, 88, 131, 205, 400,
+					    1000, 5000, INT16_MAX };
+		for (unsigned int symbol = V34_SYMBOL_RATE_2400;
+		     symbol <= V34_SYMBOL_RATE_3429; ++symbol)
+			for (uint32_t mask = 1u; mask <= 0x3fffu; mask += 37u)
+				for (uint8_t maximum = 1; maximum <= 14; ++maximum)
+					for (size_t m = 0; m < sizeof(metrics) / sizeof(metrics[0]); ++m) {
+						uint8_t plain = 0xffu;
+						enum v34_data_quality_result a, b;
+
+						measurement.decision_metric = metrics[m];
+						a = v34_data_quality_select_receive_rate(
+							(enum v34_symbol_rate)symbol, (uint16_t)mask,
+							maximum, &measurement, &plain);
+						b = v34_data_quality_select_receive_rate_report(
+							(enum v34_symbol_rate)symbol, (uint16_t)mask,
+							maximum, &measurement, &report);
+						selection_hash = hash_word(selection_hash,
+							(uint16_t)((unsigned)a << 8 | plain));
+						CHECK(a == b && (a != V34_DATA_QUALITY_OK ||
+							  plain == report.selected_rate_2400_bps_units),
+						      "report disagrees: baud=%u mask=0x%04x max=%u "
+						      "metric=%d plain=%u report=%u",
+						      symbol, (unsigned)mask, maximum, metrics[m],
+						      plain, report.selected_rate_2400_bps_units);
+					}
+		CHECK(selection_hash == UINT64_C(0x442dfb20a8480cc6),
+		      "receive-rate selections changed: 0x%016" PRIx64,
+		      selection_hash);
+	}
 	measurement.decision_metric = 100;
 	CHECK(v34_data_quality_init(&quality) == V34_DATA_QUALITY_OK &&
 	      v34_data_quality_start(

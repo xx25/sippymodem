@@ -129,21 +129,19 @@ static uint8_t next_enabled_rate(
 	return 0u;
 }
 
-enum v34_data_quality_result v34_data_quality_select_receive_rate(
+enum v34_data_quality_result v34_data_quality_select_receive_rate_report(
 	enum v34_symbol_rate symbol_rate, uint16_t enabled_rate_mask,
 	uint8_t maximum_rate_2400_bps_units,
 	const struct v34_adaptive_equalizer_quality *measurement,
-	uint8_t *selected_rate_2400_bps_units)
+	struct v34_receive_rate_selection *report)
 {
+	struct v34_receive_rate_selection result = { 0 };
 	uint8_t selected;
 	int16_t metric;
 
-	if (measurement == NULL ||
-	    selected_rate_2400_bps_units == NULL ||
+	if (measurement == NULL || report == NULL ||
 	    memory_regions_overlap(
-		measurement, sizeof(*measurement),
-		selected_rate_2400_bps_units,
-		sizeof(*selected_rate_2400_bps_units)) ||
+		measurement, sizeof(*measurement), report, sizeof(*report)) ||
 	    !v34_adaptive_equalizer_quality_is_valid(measurement) ||
 	    enabled_rate_mask == 0u ||
 	    (enabled_rate_mask & (uint16_t)~V34_RATE_PROFILE_MASK) != 0u ||
@@ -154,8 +152,9 @@ enum v34_data_quality_result v34_data_quality_select_receive_rate(
 		symbol_rate, enabled_rate_mask, maximum_rate_2400_bps_units);
 	if (selected == 0u)
 		return V34_DATA_QUALITY_INVALID_ARGUMENT;
-	metric = measurement->recent_symbol_count ==
-			 V34_ADAPTIVE_EQUALIZER_RECENT_SYMBOLS ?
+	result.recent_window = measurement->recent_symbol_count ==
+			       V34_ADAPTIVE_EQUALIZER_RECENT_SYMBOLS;
+	metric = result.recent_window ?
 		 measurement->recent_decision_metric : measurement->decision_metric;
 	for (;;) {
 		uint8_t lower = next_enabled_rate(
@@ -163,12 +162,48 @@ enum v34_data_quality_result v34_data_quality_select_receive_rate(
 		int16_t threshold = rate_threshold(
 			receive_rate_level(symbol_rate, selected), selected);
 
-		if (lower == 0u || metric < threshold)
+		result.selected_threshold = threshold;
+		if (metric < threshold)
 			break;
+		if (lower == 0u) {
+			result.floor = true;
+			break;
+		}
+		result.higher_rate_2400_bps_units = selected;
+		result.higher_threshold = threshold;
 		selected = lower;
 	}
-	*selected_rate_2400_bps_units = selected;
+	result.symbol_rate = symbol_rate;
+	result.enabled_rate_mask = enabled_rate_mask;
+	result.metric = metric;
+	result.maximum_rate_2400_bps_units = maximum_rate_2400_bps_units;
+	result.selected_rate_2400_bps_units = selected;
+	*report = result;
 	return V34_DATA_QUALITY_OK;
+}
+
+enum v34_data_quality_result v34_data_quality_select_receive_rate(
+	enum v34_symbol_rate symbol_rate, uint16_t enabled_rate_mask,
+	uint8_t maximum_rate_2400_bps_units,
+	const struct v34_adaptive_equalizer_quality *measurement,
+	uint8_t *selected_rate_2400_bps_units)
+{
+	struct v34_receive_rate_selection report;
+	enum v34_data_quality_result result;
+
+	if (selected_rate_2400_bps_units == NULL ||
+	    (measurement != NULL &&
+	     memory_regions_overlap(
+		     measurement, sizeof(*measurement),
+		     selected_rate_2400_bps_units,
+		     sizeof(*selected_rate_2400_bps_units))))
+		return V34_DATA_QUALITY_INVALID_ARGUMENT;
+	result = v34_data_quality_select_receive_rate_report(
+		symbol_rate, enabled_rate_mask, maximum_rate_2400_bps_units,
+		measurement, &report);
+	if (result == V34_DATA_QUALITY_OK)
+		*selected_rate_2400_bps_units = report.selected_rate_2400_bps_units;
+	return result;
 }
 
 enum v34_data_quality_result v34_data_quality_start(

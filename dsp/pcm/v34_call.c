@@ -574,6 +574,16 @@ static enum v34_call_result phase4_result(
 	return V34_CALL_NUMERIC_FAILURE;
 }
 
+bool v34_call_get_receive_rate_selection(
+	const struct v34_call *call,
+	struct v34_receive_rate_selection *selection)
+{
+	if (call == NULL || selection == NULL || !call->rate_selection_stored)
+		return false;
+	*selection = call->rate_selection;
+	return true;
+}
+
 enum v34_call_result v34_call_downshift_receive(struct v34_call *call)
 {
 	if (!v34_call_is_valid(call))
@@ -802,6 +812,12 @@ static enum v34_call_result sample_phase4(
 			source_context, transmit_sample,
 			&observation->events.phase4, received, echo_sample);
 	enum v34_call_result translated = phase4_result(result);
+
+	if ((observation->events.phase4 &
+	     V34_PHASE4_EXCHANGE_EVENT_RECEIVE_RATE_SELECTED) != 0) {
+		call->rate_selection = call->state.phase4.local_rate_selection;
+		call->rate_selection_stored = true;
+	}
 
 	if (translated != V34_CALL_OK)
 		return translated;
