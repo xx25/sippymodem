@@ -10,7 +10,7 @@
 
 enum { CLOCK_POINTS = 32, CLOCK_POINT_SPAN_NS = 10000000 };
 struct clock_point { uint64_t ordinal, time_ns; };
-struct packet_slot { size_t size; uint64_t ordinal; };
+struct packet_slot { size_t size; uint64_t ordinal, due_ns; bool scheduled; };
 struct transmit_clock {
 	struct clock_point points[CLOCK_POINTS];
 	uint64_t frame_ns, reserve_ns, ordinal, last_time_ns, next_deadline_ns;
@@ -182,7 +182,7 @@ enum rtp_transmit_result rtp_transmit_queue(struct rtp_transmit *transmit,
 		return RTP_TRANSMIT_INVALID;
 
 	unsigned at = (transmit->head + transmit->count) % RTP_TRANSMIT_CAPACITY;
-	transmit->packets[at] = (struct packet_slot){ size, next.ordinal - 1 };
+	transmit->packets[at] = (struct packet_slot){ .size = size, .ordinal = next.ordinal - 1 };
 	memcpy(transmit->storage + at * transmit->packet_bytes, packet, size);
 	unsigned empty = reset ? 1 : transmit->count ? 0 :
 		transmit->empty_admissions < 4 ? transmit->empty_admissions + 1 : 4;
@@ -200,8 +200,29 @@ enum rtp_transmit_result rtp_transmit_queue(struct rtp_transmit *transmit,
 	return RTP_TRANSMIT_OK;
 }
 
+enum rtp_transmit_result rtp_transmit_queue_at(struct rtp_transmit *transmit,
+	const void *packet, size_t size, uint64_t due_ns)
+{
+	if (!transmit || !packet || !size || size > transmit->packet_bytes ||
+	    transmit->accepted == UINT64_MAX)
+		return RTP_TRANSMIT_INVALID;
+	if (transmit->count == RTP_TRANSMIT_CAPACITY)
+		return RTP_TRANSMIT_FULL;
+	unsigned at = (transmit->head + transmit->count) % RTP_TRANSMIT_CAPACITY;
+	transmit->packets[at] = (struct packet_slot){
+		.size = size, .due_ns = due_ns, .scheduled = true };
+	memcpy(transmit->storage + at * transmit->packet_bytes, packet, size);
+	transmit->count++;
+	transmit->accepted++;
+	return RTP_TRANSMIT_OK;
+}
+
 static bool due_at(const struct rtp_transmit *transmit, uint64_t now_ns, uint64_t *due)
 {
+	if (transmit->packets[transmit->head].scheduled) {
+		*due = transmit->packets[transmit->head].due_ns;
+		return true;
+	}
 	if (transmit->credit_limited) {
 		*due = now_ns;
 		return true;
@@ -250,10 +271,12 @@ bool rtp_transmit_sent(struct rtp_transmit *transmit, uint64_t now_ns)
 	uint64_t due;
 	if (!due_at(transmit, now_ns, &due) || !frame_pacer_take(&transmit->ceiling, now_ns))
 		return false;
-	uint64_t interval = (uint64_t)transmit->clock.interval_ns;
-	transmit->last_due_ns = due;
-	transmit->last_due_valid = true;
-	transmit->clock.next_deadline_ns = add_u64_saturating(due, interval);
+	if (!transmit->packets[transmit->head].scheduled) {
+		uint64_t interval = (uint64_t)transmit->clock.interval_ns;
+		transmit->last_due_ns = due;
+		transmit->last_due_valid = true;
+		transmit->clock.next_deadline_ns = add_u64_saturating(due, interval);
+	}
 	transmit->head = (transmit->head + 1) % RTP_TRANSMIT_CAPACITY;
 	transmit->count--;
 	transmit->sent++;

@@ -409,6 +409,8 @@ enum modem_host_result modem_host_step(
 	if (host->last_session_result != SIP_SESSION_OK &&
 	    !binding_failed)
 		return MODEM_HOST_SESSION_ERROR;
+	if (sip_session_process_transmit(host->session, now_ns) != SIP_SESSION_OK)
+		return suspend_failed_audio(host, MODEM_HOST_AUDIO_ERROR);
 
 	if (sip_session_receive_draining(host->session)) {
 		/* Retired media needs no wall-clock/gap hold. Keep the usual per-step
@@ -462,6 +464,7 @@ enum modem_host_result modem_host_step(
 					break;
 				}
 				size_t processed = 0;
+				sip_session_set_frame_time(host->session, host->receive_clock.frame_ns);
 				host->last_audio_scheduler_result = audio_scheduler_step_remote(
 					&host->audio_scheduler, 1, &processed);
 				frames += processed;
@@ -562,6 +565,10 @@ uint64_t modem_host_wait_ns(
 			now_ns = host->remote_now_ns;
 		if (host->paced_clock) {
 			uint64_t wait = receive_clock_wait_ns(&host->receive_clock, now_ns);
+			uint64_t held = sip_session_transmit_wait_ns(host->session, now_ns);
+
+			if (held < wait)
+				wait = held;
 			return wait < MODEM_HOST_SIGNALING_POLL_NS ? wait : MODEM_HOST_SIGNALING_POLL_NS;
 		}
 		if (host->remote_starting) {
@@ -713,6 +720,27 @@ enum sip_session_result modem_host_prepare_media(struct modem_host *host)
 {
 	return host != NULL ? sip_session_begin_media_batch(host->session) :
 		SIP_SESSION_INVALID_ARGUMENT;
+}
+
+enum sip_session_result modem_host_process_transmit(struct modem_host *host, uint64_t now_ns)
+{
+	return host != NULL ? sip_session_process_transmit(host->session, now_ns) :
+		SIP_SESSION_INVALID_ARGUMENT;
+}
+
+uint64_t modem_host_transmit_accepted(const struct modem_host *host)
+{
+	return host != NULL ? sip_session_transmit_accepted(host->session) : 0;
+}
+
+uint64_t modem_host_transmit_retired(const struct modem_host *host)
+{
+	return host != NULL ? sip_session_transmit_retired(host->session) : 0;
+}
+
+bool modem_host_transmit_is_held(const struct modem_host *host)
+{
+	return host != NULL && sip_session_transmit_is_held(host->session);
 }
 
 enum sip_session_result modem_host_finish_media(struct modem_host *host)

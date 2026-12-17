@@ -30,6 +30,10 @@ struct sippymodem_line {
 	uint64_t media_deadline;
 	bool finish_requested;
 	int finish_pending;
+	/* Packets the transport must have retired for the modem's last bits to
+	 * have left; those after them carry only idle carrier. */
+	uint64_t finish_tail;
+	bool finish_tail_known;
 	struct sippymodem_line_config config;
 	struct sippymodem_status status;
 	struct sippymodem_call_facts facts;
@@ -357,6 +361,7 @@ static void begin_call(struct sippymodem_line *line)
 	line->media_deadline = 0;
 	line->finish_requested = false;
 	line->finish_pending = 1;
+	line->finish_tail_known = false;
 	line->log_time = 0;
 	memset(&line->log_progress, 0, sizeof(line->log_progress));
 	line->status.state_sequence++;
@@ -797,6 +802,7 @@ struct sippymodem_line *sippymodem_line_create(struct sippymodem_server *server,
 	    config->digital_role > 2 || config->compression_types > 3 ||
 	    (unsigned int)config->ec_policy > SIPPYMODEM_EC_REQUIRED || config->rtp_port > 65535 ||
 	    config->frame_ms == 0 || config->frame_ms > 120 || config->jitter_ms > 10000 ||
+	    config->transmit_hold_ms > media_transmit_hold_limit_ms(config->frame_ms) ||
 	    config->min_bps > MODEM_MAX_RATE || config->max_bps > MODEM_MAX_RATE ||
 	    (config->min_bps != 0 && config->min_bps < MODEM_MIN_RATE) ||
 	    (config->max_bps != 0 && config->max_bps < MODEM_MIN_RATE) ||
@@ -837,6 +843,7 @@ struct sippymodem_line *sippymodem_line_create(struct sippymodem_server *server,
 	owned.media.frame_duration_ms = config->frame_ms;
 	owned.media.jitter_buffer_ms = config->jitter_ms;
 	owned.media.remote_clock = config->remote_clock;
+	owned.media.transmit_hold_ms = config->transmit_hold_ms;
 	if (!copy_setting(owned.recording.prefix, config->recording_prefix))
 		goto fail;
 	const struct sip_signaling_callbacks callbacks = {
@@ -1081,6 +1088,20 @@ static enum sippymodem_result check_call(struct sippymodem_line *line, uint64_t 
 	return line->started && line->active ? SIPPYMODEM_OK : SIPPYMODEM_CLOSED;
 }
 
+/* The modem has sent everything, and so has the transport. */
+static int finish_transmit(struct sippymodem_line *line)
+{
+	int pending = modem_finish_transmit(line_modem(line));
+
+	if (pending != 0)
+		return pending;
+	if (!line->finish_tail_known) {
+		line->finish_tail = modem_host_transmit_accepted(line_host(line));
+		line->finish_tail_known = true;
+	}
+	return modem_host_transmit_retired(line_host(line)) < line->finish_tail ? 1 : 0;
+}
+
 enum sippymodem_result sippymodem_finish_tx(struct sippymodem_line *line,
 	uint64_t generation)
 {
@@ -1097,7 +1118,7 @@ enum sippymodem_result sippymodem_finish_tx(struct sippymodem_line *line,
 		return line->status.phase == SIPPYMODEM_DISCONNECTING ? SIPPYMODEM_CLOSED : SIPPYMODEM_AGAIN;
 	line->finish_requested = true;
 	if (!media_worker_busy(line->worker))
-		line->finish_pending = modem_finish_transmit(line_modem(line));
+		line->finish_pending = finish_transmit(line);
 	return line->finish_pending < 0 ? SIPPYMODEM_ERROR :
 		line->finish_pending == 0 ? SIPPYMODEM_OK : SIPPYMODEM_AGAIN;
 }
@@ -1195,7 +1216,8 @@ static bool collect_media(struct sippymodem_line *line, bool wait)
 		return !media_worker_busy(line->worker);
 	if (!job.notified || !wake_signal_take(&line->server->wake))
 		line->server->event_overflow = true;
-	if (modem_host_finish_media(line_host(line)) != SIP_SESSION_OK)
+	if (modem_host_finish_media(line_host(line)) != SIP_SESSION_OK ||
+	    modem_host_process_transmit(line_host(line), line->server->now) != SIP_SESSION_OK)
 		job.result = MODEM_HOST_SESSION_ERROR;
 	(void)modem_line_flush_signaling(line->core);
 	if (line->remote_closing && !modem_host_media_is_configured(line_host(line)))
@@ -1220,7 +1242,7 @@ static bool collect_media(struct sippymodem_line *line, bool wait)
 	log_progress(line);
 	log_diagnostics(line);
 	if (line->finish_requested && line->status.ready)
-		line->finish_pending = modem_finish_transmit(modem);
+		line->finish_pending = finish_transmit(line);
 	if (line->terminal_due && !modem->started) {
 		line->terminal_due = false;
 		emit(line, SIPPYMODEM_EVENT_DISCONNECTED);
@@ -1228,6 +1250,9 @@ static bool collect_media(struct sippymodem_line *line, bool wait)
 	line->media_deadline = job.datagrams >= RTP_ENDPOINT_MAX_DRAIN ? line->server->now :
 		add_u64_saturating(line->server->now,
 			modem_host_wait_ns(line_host(line), line->server->now));
+	/* Reading can collect between process() and wait(). */
+	if (line->media_deadline < line->server->next_deadline)
+		line->server->next_deadline = line->media_deadline;
 	return true;
 }
 
@@ -1283,6 +1308,24 @@ enum sippymodem_result sippymodem_process(struct sippymodem_server *server,
 		/* Records from signaling-only endings (no media job ran). */
 		log_diagnostics(line);
 		if (now_ns >= line->media_deadline || media_read_ready(line)) {
+			/* Held packets go first: the job below may take most of a
+			 * frame. A failed send stays queued, and collecting that job
+			 * retries and reports it. With nothing else due or received,
+			 * no job is needed. */
+			if (modem_host_transmit_is_held(line_host(line)) &&
+			    modem_host_process_transmit(line_host(line), now_ns) == SIP_SESSION_OK &&
+			    line_modem(line)->started) {
+				uint64_t wait = modem_host_wait_ns(line_host(line), now_ns);
+
+				if (wait != 0 && !media_read_ready(line)) {
+					line->media_deadline = add_u64_saturating(now_ns, wait);
+					if (line->media_deadline < next)
+						next = line->media_deadline;
+					if (line->attempt_deadline != 0 && line->attempt_deadline < next)
+						next = line->attempt_deadline;
+					continue;
+				}
+			}
 			(void)modem_host_prepare_media(line_host(line));
 			synchronize(line);
 			if (line_modem(line)->started) {

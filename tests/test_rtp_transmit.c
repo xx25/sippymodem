@@ -218,10 +218,44 @@ static bool test_feedback(void)
 	return true;
 }
 
+/* Packets that bring their own schedule: kept to it whatever came before. */
+static bool test_scheduled(void)
+{
+	const uint64_t ms = 1000000;
+	struct rtp_transmit *queue = rtp_transmit_create(20 * ms, 15 * ms, 1);
+	uint8_t value = 0;
+	size_t size;
+
+	CHECK(queue != NULL, "scheduled queue failed");
+	/* The producer's rate steps from 20 ms to 16 ms; the packets follow. */
+	uint64_t due = 1000 * ms;
+	for (unsigned i = 0; i < 100; ++i, ++value) {
+		CHECK(rtp_transmit_queue_at(queue, &value, 1, due) == RTP_TRANSMIT_OK &&
+		      rtp_transmit_wait_ns(queue, due - 7 * ms) == 7 * ms &&
+		      rtp_transmit_peek(queue, due - 1, &size) == NULL, "packet %u left early", i);
+		const uint8_t *packet = rtp_transmit_peek(queue, due, &size);
+		CHECK(packet != NULL && *packet == value && size == 1 &&
+		      rtp_transmit_sent(queue, due), "packet %u was not due", i);
+		due += i < 50 ? 20 * ms : 16 * ms;
+	}
+	/* Overdue ones go at once, under the ceiling, in order. */
+	for (unsigned i = 0; i < 2; ++i, ++value)
+		CHECK(rtp_transmit_queue_at(queue, &value, 1, due - 100 * ms) == RTP_TRANSMIT_OK &&
+		      rtp_transmit_peek(queue, due, &size) != NULL &&
+		      rtp_transmit_sent(queue, due), "overdue packet %u was held", i);
+	CHECK(rtp_transmit_queue_at(queue, &value, 1, UINT64_MAX) == RTP_TRANSMIT_OK &&
+	      rtp_transmit_clear(queue) == 1 && rtp_transmit_wait_ns(queue, due) == UINT64_MAX &&
+	      rtp_transmit_queue_at(queue, &value, 2, due) == RTP_TRANSMIT_INVALID,
+	      "scheduled packet was not cancelled or bounded");
+	rtp_transmit_destroy(queue);
+	return true;
+}
+
 int main(void)
 {
 	if (!test_bytes_and_bounds() || !test_epochs() || !test_bounds() || !test_clocks() ||
-	    !clock_case(10000000, 1, 1, UNDERRUN) || !test_feedback())
+	    !clock_case(10000000, 1, 1, UNDERRUN) || !test_feedback() ||
+	    !test_scheduled())
 		return 1;
 	puts("RTP transmit byte ownership, bounds, epochs, clock matrix, feedback and cancellation passed");
 	return 0;

@@ -38,6 +38,7 @@ struct rtp_runtime {
 	struct rtp_stream stream;
 	struct rtp_endpoint endpoint;
 	struct rtp_transmit_batch transmit_batch;
+	struct rtp_transmit *transmit_queue;
 };
 
 static bool fill_random(void *data, size_t size)
@@ -165,6 +166,16 @@ struct rtp_runtime *rtp_runtime_create(
 	if (!rtp_endpoint_init(
 		    &runtime->endpoint, &runtime->stream, &endpoint_config))
 		goto fail;
+	if (media_transmit_hold_ms(config) != 0) {
+		runtime->transmit_queue = rtp_transmit_create(
+			config->frame_duration_ms * UINT64_C(1000000),
+			media_transmit_hold_ms(config) * UINT64_C(1000000), runtime->packet_capacity);
+		if (runtime->transmit_queue == NULL)
+			goto fail;
+		runtime->endpoint.transmit_queue = runtime->transmit_queue;
+		runtime->endpoint.transmit_hold_ns =
+			media_transmit_hold_ms(config) * UINT64_C(1000000);
+	}
 	return runtime;
 
 fail:
@@ -178,6 +189,7 @@ void rtp_runtime_destroy(
 	if (runtime == NULL)
 		return;
 	rtp_endpoint_close(&runtime->endpoint);
+	rtp_transmit_destroy(runtime->transmit_queue);
 	free(runtime->packet_workspace);
 	free(runtime->receive_workspace);
 	free(runtime->slots);
@@ -320,6 +332,45 @@ struct rtp_endpoint *rtp_runtime_endpoint(
 	struct rtp_runtime *runtime)
 {
 	return runtime != NULL ? &runtime->endpoint : NULL;
+}
+
+void rtp_runtime_set_frame_time(struct rtp_runtime *runtime, uint64_t frame_ns)
+{
+	if (runtime != NULL)
+		runtime->endpoint.transmit_frame_ns = frame_ns;
+}
+
+enum rtp_endpoint_result rtp_runtime_process_transmit(struct rtp_runtime *runtime, uint64_t now_ns)
+{
+	if (runtime == NULL)
+		return RTP_ENDPOINT_INVALID_ARGUMENT;
+	if (runtime->transmit_queue == NULL)
+		return RTP_ENDPOINT_OK;
+	return rtp_endpoint_process_transmit(&runtime->endpoint, now_ns);
+}
+
+uint64_t rtp_runtime_transmit_wait_ns(const struct rtp_runtime *runtime, uint64_t now_ns)
+{
+	return runtime == NULL || runtime->transmit_queue == NULL ? UINT64_MAX :
+		rtp_endpoint_transmit_wait_ns(&runtime->endpoint, now_ns);
+}
+
+bool rtp_runtime_transmit_is_held(const struct rtp_runtime *runtime)
+{
+	return runtime != NULL && rtp_transmit_get_status(runtime->transmit_queue).queued != 0;
+}
+
+uint64_t rtp_runtime_transmit_accepted(const struct rtp_runtime *runtime)
+{
+	return runtime != NULL ? rtp_transmit_get_status(runtime->transmit_queue).accepted : 0;
+}
+
+uint64_t rtp_runtime_transmit_retired(const struct rtp_runtime *runtime)
+{
+	if (runtime == NULL)
+		return 0;
+	struct rtp_transmit_status status = rtp_transmit_get_status(runtime->transmit_queue);
+	return status.sent + status.canceled;
 }
 
 enum rtp_endpoint_result rtp_runtime_begin_transmit_batch(struct rtp_runtime *runtime)

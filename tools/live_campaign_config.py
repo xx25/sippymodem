@@ -27,6 +27,7 @@ SIP_ENVIRONMENT_KEYS = frozenset(
         "SIP_GAIN",
         "SIP_ID",
         "SIP_JB_MS",
+        "SIP_TX_HOLD_MS",
         "SIP_LOGIN",
         "SIP_LOG_LEVEL",
         "SIP_PASSWORD",

@@ -62,6 +62,7 @@ Settings come from the environment (the names follow `slmodemd`):
 | `SIP_CODEC` | `PCMU` | `PCMU` or `PCMA`. Must match the PBX leg so nothing transcodes. |
 | `SIP_FRAME_MS` | `20` | RTP packet time. |
 | `SIP_JB_MS` | `60` | Receive reorder reserve. |
+| `SIP_TX_HOLD_MS` | `0` | Send each packet this long after its frame was due, for an even spacing; at most three quarters of `SIP_FRAME_MS`. `0` sends as soon as the frame is computed. No effect with `SIP_JB_MS=0` or `SIP_REMOTE_CLOCK=0`. |
 | `SIP_REMOTE_CLOCK` | `1` | Pace media from the far end's RTP. |
 | `MODEM_MS` | `0` (automatic, V.92 down) | Highest modulation, as a Hayes `+MS` number: `34` caps the line at V.34. |
 | `MODEM_MIN_BPS`, `MODEM_MAX_BPS` | | Rate bounds. |

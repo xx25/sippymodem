@@ -68,6 +68,17 @@ enum rtp_endpoint_result rtp_runtime_send_g711(
 struct rtp_endpoint *rtp_runtime_endpoint(
 	struct rtp_runtime *runtime);
 
+/* With a transmit hold configured: name the due time of the frames produced
+ * next, release the packets that have become due, and the time to the next.
+ * Without one these do nothing and report no wait. */
+void rtp_runtime_set_frame_time(struct rtp_runtime *runtime, uint64_t frame_ns);
+enum rtp_endpoint_result rtp_runtime_process_transmit(struct rtp_runtime *runtime, uint64_t now_ns);
+uint64_t rtp_runtime_transmit_wait_ns(const struct rtp_runtime *runtime, uint64_t now_ns);
+bool rtp_runtime_transmit_is_held(const struct rtp_runtime *runtime);
+/* Packets ever taken into the hold, and those that have left it again. */
+uint64_t rtp_runtime_transmit_accepted(const struct rtp_runtime *runtime);
+uint64_t rtp_runtime_transmit_retired(const struct rtp_runtime *runtime);
+
 enum rtp_endpoint_result rtp_runtime_begin_transmit_batch(struct rtp_runtime *runtime);
 enum rtp_endpoint_result rtp_runtime_finish_transmit_batch(struct rtp_runtime *runtime);
 

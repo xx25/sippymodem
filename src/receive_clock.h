@@ -13,6 +13,8 @@ struct receive_clock {
 	struct frame_clock frames;
 	struct frame_pacer ceiling;
 	uint64_t nominal_interval_ns, last_time_ns, observation_elapsed_ns;
+	/* When the frame last taken was due. */
+	uint64_t frame_ns;
 	size_t reserve_samples, frame_samples;
 	unsigned sample_rate;
 	double integral, phase[4], phase_sum;

@@ -463,12 +463,16 @@ static enum rtp_endpoint_result send_packet(struct rtp_endpoint *endpoint,
 }
 
 static enum rtp_endpoint_result send_or_queue(struct rtp_endpoint *endpoint,
-	const uint8_t *packet, size_t size, const struct sockaddr_in *remote)
+	const uint8_t *packet, size_t size, uint64_t frame_ns, const struct sockaddr_in *remote)
 {
 	if (endpoint->transmit_queue == NULL)
 		return send_packet(endpoint, packet, size, remote, NULL);
 	struct rtp_transmit_status status = rtp_transmit_get_status(endpoint->transmit_queue);
-	if (rtp_transmit_queue(endpoint->transmit_queue, packet, size, endpoint->transmit_now_ns) != RTP_TRANSMIT_OK)
+	enum rtp_transmit_result queued = frame_ns != 0 && endpoint->transmit_hold_ns != 0 ?
+		rtp_transmit_queue_at(endpoint->transmit_queue, packet, size,
+			frame_ns + endpoint->transmit_hold_ns) :
+		rtp_transmit_queue(endpoint->transmit_queue, packet, size, endpoint->transmit_now_ns);
+	if (queued != RTP_TRANSMIT_OK)
 		return RTP_ENDPOINT_MEDIA_ERROR;
 	const struct rtp_receiver_stats *stats = &endpoint->stream->receiver.stats;
 	struct rtp_transmit_observation snapshot = {
@@ -550,10 +554,12 @@ static enum rtp_endpoint_result send_frame(
 		if (batch->count >= MEDIA_MAX_CATCHUP_FRAMES || packet_size > RTP_ENDPOINT_MAX_DATAGRAM)
 			return RTP_ENDPOINT_MEDIA_ERROR;
 		batch->packets[batch->count].size = packet_size;
+		batch->packets[batch->count].time_ns = endpoint->transmit_frame_ns;
 		memcpy(batch->packets[batch->count++].data, packet_workspace, packet_size);
 		return RTP_ENDPOINT_OK;
 	}
-	return send_or_queue(endpoint, packet_workspace, packet_size, &remote_address);
+	return send_or_queue(endpoint, packet_workspace, packet_size,
+		endpoint->transmit_frame_ns, &remote_address);
 }
 
 enum rtp_endpoint_result rtp_endpoint_send(
@@ -630,7 +636,8 @@ enum rtp_endpoint_result rtp_endpoint_finish_transmit_batch(struct rtp_endpoint 
 		return RTP_ENDPOINT_NO_REMOTE;
 	for (unsigned int i = 0; i < count; ++i) {
 		enum rtp_endpoint_result result = send_or_queue(endpoint,
-			batch->packets[i].data, batch->packets[i].size, &remote);
+			batch->packets[i].data, batch->packets[i].size,
+			batch->packets[i].time_ns, &remote);
 		if (result != RTP_ENDPOINT_OK)
 			return result;
 	}

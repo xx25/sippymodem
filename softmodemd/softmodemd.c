@@ -780,12 +780,13 @@ int main(int argc, char **argv)
 	sippymodem_line_config_init(&lc);
 	unsigned int ms = 0, min_bps = 0, max_bps = 0, comp = lc.compression_types;
 	unsigned int rtp = 0, frame = lc.frame_ms, jitter = lc.jitter_ms, timeout = lc.call_timeout_ms;
-	unsigned int remote_clock = 1;
+	unsigned int remote_clock = 1, hold = 0;
 	if (!env_uint("MODEM_MS", 0, 255, &ms) || !env_uint("MODEM_MIN_BPS", 0, 64000, &min_bps) ||
 	    !env_uint("MODEM_MAX_BPS", 0, 64000, &max_bps) || !env_uint("MODEM_COMPRESSION", 0, 3, &comp) ||
 	    !env_uint("SIP_RTP_PORT", 0, 65535, &rtp) || !env_uint("SIP_FRAME_MS", 1, 1000, &frame) ||
 	    !env_uint("SIP_JB_MS", 0, 10000, &jitter) || !env_uint("CALL_TIMEOUT_MS", 1000, 600000, &timeout) ||
-	    !env_uint("SIP_REMOTE_CLOCK", 0, 1, &remote_clock))
+	    !env_uint("SIP_REMOTE_CLOCK", 0, 1, &remote_clock) ||
+	    !env_uint("SIP_TX_HOLD_MS", 0, frame * 3 / 4, &hold))
 		return 2;
 	lc.modulation = ms;
 	if (min_bps != 0)
@@ -796,6 +797,7 @@ int main(int argc, char **argv)
 	lc.rtp_port = rtp;
 	lc.frame_ms = frame;
 	lc.jitter_ms = jitter;
+	lc.transmit_hold_ms = hold;
 	lc.call_timeout_ms = timeout;
 	lc.remote_clock = remote_clock != 0;
 	lc.recording_prefix = env("SIP_RECORD_PREFIX");

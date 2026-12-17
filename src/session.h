@@ -106,6 +106,14 @@ enum rtp_endpoint_result sip_session_last_rtp_result(
 
 /* Owner-side socket drain/flush around an exclusive worker media job. */
 enum sip_session_result sip_session_begin_media_batch(struct sip_session *session);
+/* See rtp_runtime_set_frame_time() and its neighbours. Only the owner of the
+ * socket may release packets: never from within a media batch. */
+void sip_session_set_frame_time(struct sip_session *session, uint64_t frame_ns);
+enum sip_session_result sip_session_process_transmit(struct sip_session *session, uint64_t now_ns);
+uint64_t sip_session_transmit_wait_ns(const struct sip_session *session, uint64_t now_ns);
+bool sip_session_transmit_is_held(const struct sip_session *session);
+uint64_t sip_session_transmit_accepted(const struct sip_session *session);
+uint64_t sip_session_transmit_retired(const struct sip_session *session);
 /* Keep a retired transport configured while the modem retains accepted input.
  * No further socket reads extend that tail; false permits final cleanup once
  * the original RTP storage has also drained. Query the modem after collection. */

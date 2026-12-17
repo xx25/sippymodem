@@ -48,7 +48,7 @@ struct rtp_endpoint_stats {
  * borrowed exclusively by its endpoint between owner-side begin/finish. */
 struct rtp_transmit_batch {
 	unsigned int count;
-	struct { size_t size; uint8_t data[RTP_ENDPOINT_MAX_DATAGRAM]; }
+	struct { size_t size; uint64_t time_ns; uint8_t data[RTP_ENDPOINT_MAX_DATAGRAM]; }
 		packets[MEDIA_MAX_CATCHUP_FRAMES];
 };
 
@@ -77,6 +77,10 @@ struct rtp_endpoint {
 	 * DSP jobs keep using the existing copied batch. */
 	struct rtp_transmit *transmit_queue;
 	uint64_t transmit_now_ns;
+	/* When the frame being produced was due, and how long after that its
+	 * packet leaves; without either the queue times packets on arrival. */
+	uint64_t transmit_frame_ns;
+	uint64_t transmit_hold_ns;
 	struct rtp_transmit_observation transmit_observations[RTP_TRANSMIT_CAPACITY];
 };
 

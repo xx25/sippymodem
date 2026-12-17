@@ -134,5 +134,13 @@ const char *modem_host_result_name(enum modem_host_result result);
 /* Shared SDK lines: owner drains/flushes sockets outside each worker DSP job. */
 enum sip_session_result modem_host_prepare_media(struct modem_host *host);
 enum sip_session_result modem_host_finish_media(struct modem_host *host);
+/* Release packets whose hold has ended; owner only, outside a worker's job.
+ * modem_host_step() does this itself when no job is prepared. */
+enum sip_session_result modem_host_process_transmit(struct modem_host *host, uint64_t now_ns);
+/* A produced packet still waits for its time. */
+bool modem_host_transmit_is_held(const struct modem_host *host);
+/* What was produced by now has left once retired reaches today's accepted. */
+uint64_t modem_host_transmit_accepted(const struct modem_host *host);
+uint64_t modem_host_transmit_retired(const struct modem_host *host);
 
 #endif

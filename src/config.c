@@ -198,6 +198,9 @@ int config_apply_environment(
 			     10000, error));
 	APPLY(apply_unsigned(&updated.media.frame_duration_ms, "SIP_FRAME_MS", 1,
 			     1000, error));
+	APPLY(apply_unsigned(&updated.media.transmit_hold_ms, "SIP_TX_HOLD_MS", 0,
+			     media_transmit_hold_limit_ms(updated.media.frame_duration_ms),
+			     error));
 	APPLY(apply_boolean(&updated.media.remote_clock, "SIP_REMOTE_CLOCK",
 			    error));
 	APPLY(apply_boolean(&updated.media.pcm_codec_grid, "SIP_PCM_CODEC_GRID",

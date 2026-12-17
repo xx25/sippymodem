@@ -414,6 +414,50 @@ bool sip_session_media_cleanup_pending(const struct sip_session *session)
 	return session != NULL && rtp_runtime_endpoint(session->rtp)->discard_pending;
 }
 
+void sip_session_set_frame_time(struct sip_session *session, uint64_t frame_ns)
+{
+	if (session != NULL)
+		rtp_runtime_set_frame_time(session->rtp, frame_ns);
+}
+
+enum sip_session_result sip_session_process_transmit(struct sip_session *session, uint64_t now_ns)
+{
+	if (session == NULL)
+		return SIP_SESSION_INVALID_ARGUMENT;
+	/* A call that only drains what it received sends no more. */
+	if (!session->opened || session->media_batch || sip_session_receive_draining(session))
+		return SIP_SESSION_OK;
+	enum rtp_endpoint_result result = rtp_runtime_process_transmit(session->rtp, now_ns);
+	/* A call that ended with packets still held has nowhere to send them;
+	 * losing the peer retires them with it. */
+	if (result == RTP_ENDPOINT_OK || result == RTP_ENDPOINT_NO_REMOTE)
+		return SIP_SESSION_OK;
+	session->last_rtp_result = result;
+	return SIP_SESSION_RTP_ERROR;
+}
+
+uint64_t sip_session_transmit_wait_ns(const struct sip_session *session, uint64_t now_ns)
+{
+	return session != NULL && session->opened && !sip_session_receive_draining(session) ?
+		rtp_runtime_transmit_wait_ns(session->rtp, now_ns) : UINT64_MAX;
+}
+
+uint64_t sip_session_transmit_accepted(const struct sip_session *session)
+{
+	return session != NULL ? rtp_runtime_transmit_accepted(session->rtp) : 0;
+}
+
+uint64_t sip_session_transmit_retired(const struct sip_session *session)
+{
+	return session != NULL ? rtp_runtime_transmit_retired(session->rtp) : 0;
+}
+
+bool sip_session_transmit_is_held(const struct sip_session *session)
+{
+	return session != NULL && session->opened && !sip_session_receive_draining(session) &&
+	       rtp_runtime_transmit_is_held(session->rtp);
+}
+
 enum sip_session_result sip_session_begin_media_batch(struct sip_session *session)
 {
 	if (session == NULL || session->media_batch || session->server == NULL)

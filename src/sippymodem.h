@@ -140,6 +140,10 @@ struct sippymodem_line_config {
 	bool remote_clock;
 	bool alaw;
 	const char *recording_prefix; /* Optional private recording; copied at create. */
+	/* Send each packet this long after its frame was due instead of when its
+	 * DSP finishes, for an even spacing: at most three quarters of frame_ms,
+	 * 0 sends at once. No effect without remote_clock and jitter_ms. */
+	unsigned int transmit_hold_ms;
 };
 
 struct sippymodem_status {

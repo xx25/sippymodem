@@ -14,7 +14,7 @@ static const char *const config_environment[] = {
 	"SIP_PROXY",       "SIP_REALM",       "SIP_TARGET",
 	"SIP_PORT",        "SIP_LOG_LEVEL",   "SIP_REGISTER",
 	"SIP_AUTO_ANSWER", "SIP_CODEC",       "SIP_RTP_PORT",
-	"SIP_JB_MS",       "SIP_FRAME_MS",    "SIP_REMOTE_CLOCK",
+	"SIP_JB_MS",       "SIP_FRAME_MS",    "SIP_REMOTE_CLOCK", "SIP_TX_HOLD_MS",
 	"SIP_GAIN",        "SIP_TX_GAIN",     "SIP_RX_GAIN",
 	"MODEM_LOG_TARGET", "SIP_RECORD_PREFIX", "SIP_TRACE", "SIP_PCM_CODEC_GRID",
 };
@@ -80,6 +80,7 @@ static bool set_test_environment(void)
 	       setenv("SIP_RTP_PORT", "4000", 1) == 0 &&
 	       setenv("SIP_JB_MS", "30", 1) == 0 &&
 	       setenv("SIP_FRAME_MS", "20", 1) == 0 &&
+	       setenv("SIP_TX_HOLD_MS", "15", 1) == 0 &&
 	       setenv("SIP_REMOTE_CLOCK", "false", 1) == 0 &&
 	       setenv("SIP_PCM_CODEC_GRID", "true", 1) == 0 &&
 	       setenv("SIP_GAIN", "0.75", 1) == 0 &&
@@ -100,6 +101,14 @@ static bool test_environment_overrides(void)
 	clear_environment();
 
 	CHECK(config.log_target == LOG_TARGET_SYSLOG, "log target was not applied");
+	CHECK(config.media.transmit_hold_ms == 15, "transmit hold was not applied");
+	setenv("SIP_FRAME_MS", "10", 1);
+	setenv("SIP_TX_HOLD_MS", "8", 1);
+	struct app_config refused = config;
+	CHECK(config_apply_environment(&refused, &error) != 0 &&
+	      refused.media.transmit_hold_ms == 15,
+	      "a hold into the next frame's processing was accepted");
+	clear_environment();
 	CHECK(strcmp(config.sip.user, "alice") == 0, "SIP user was not applied");
 	CHECK(strcmp(config.sip.password, "secret") == 0,
 	      "SIP password was not applied");

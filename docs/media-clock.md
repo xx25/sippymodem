@@ -37,6 +37,16 @@ All modes retain bounded timestamp storage and received-sample provenance.
 The remote modes retain a separate two-second source timestamp window for
 processing backlogs. That storage is not two seconds of prefill.
 
+- `SIP_TX_HOLD_MS` (`transmit_hold_ms` in the library), paced mode only: each
+  packet leaves this long after its frame was due on the receive clock, rather
+  than when its DSP happens to finish, so its spacing does not show the CPU
+  load. At most three quarters of a frame, which leaves time to send before the
+  next frame's DSP starts; DSP that takes longer sends at once. It costs up to
+  that much one-way delay. The default `0` sends each frame when it is computed.
+  Reading received bytes can finish a frame's DSP between two `process` calls
+  and bring the next release forward: a native event loop calls `process` after
+  it, `sippymodem_wait` takes it into account by itself.
+
 ## Clock discipline and work bounds
 
 Paced operation observes source-clock lead relative to playout, including

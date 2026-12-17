@@ -31,6 +31,7 @@ SAFE_ENVIRONMENT_KEYS = frozenset(
         "SIP_FRAME_MS",
         "SIP_GAIN",
         "SIP_JB_MS",
+        "SIP_TX_HOLD_MS",
         "SIP_LOG_LEVEL",
         "SIP_REMOTE_CLOCK",
         "SIP_PCM_CODEC_GRID",

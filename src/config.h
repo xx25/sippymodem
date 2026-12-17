@@ -38,6 +38,10 @@ struct media_config {
 	unsigned int jitter_buffer_ms;
 	unsigned int frame_duration_ms;
 	bool remote_clock;
+	/* Send each packet this long after its frame was due, not when its DSP
+	 * happens to finish; 0 sends at once. Paced source-clock mode only, and
+	 * no more than media_transmit_hold_limit_ms(). */
+	unsigned int transmit_hold_ms;
 	bool pcm_codec_grid;
 	double transmit_gain;
 	double receive_gain;
@@ -54,6 +58,21 @@ static inline unsigned media_receive_prefill_ms(const struct media_config *confi
 {
 	return config->remote_clock && config->jitter_buffer_ms ?
 	       config->jitter_buffer_ms + config->frame_duration_ms : config->jitter_buffer_ms;
+}
+
+/* The next frame's DSP keeps its worker busy: leave time to send before it. */
+static inline unsigned media_transmit_hold_limit_ms(unsigned frame_duration_ms)
+{
+	return frame_duration_ms - frame_duration_ms / 4 - (frame_duration_ms % 4 != 0);
+}
+
+static inline unsigned media_transmit_hold_ms(const struct media_config *config)
+{
+	unsigned limit = media_transmit_hold_limit_ms(config->frame_duration_ms);
+
+	if (!config->remote_clock || !config->jitter_buffer_ms)
+		return 0;
+	return config->transmit_hold_ms < limit ? config->transmit_hold_ms : limit;
 }
 
 struct app_config {

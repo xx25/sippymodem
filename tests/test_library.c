@@ -1531,14 +1531,18 @@ static bool test_transmit_completion(void)
 		unsigned jitter_ms;
 		enum sippymodem_error_control ec;
 		enum sippymodem_compression negotiated;
+		unsigned hold_ms;
 	} profiles[] = {
-		{ 21, 0, false, 60, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE },
-		{ 21, 0, false, 0, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE },
-		{ 21, 0, true, 60, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE },
-		{ 21, 0, false, 200, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE },
-		{ 122, 0, true, 60, SIPPYMODEM_LAPM, SIPPYMODEM_COMP_NONE },
-		{ 122, 1, true, 60, SIPPYMODEM_LAPM, SIPPYMODEM_COMP_V42BIS },
-		{ 122, 2, true, 60, SIPPYMODEM_LAPM, SIPPYMODEM_COMP_V44 },
+		{ 21, 0, false, 60, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE, 0 },
+		{ 21, 0, false, 0, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE, 0 },
+		{ 21, 0, true, 60, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE, 0 },
+		{ 21, 0, false, 200, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE, 0 },
+		{ 122, 0, true, 60, SIPPYMODEM_LAPM, SIPPYMODEM_COMP_NONE, 0 },
+		{ 122, 1, true, 60, SIPPYMODEM_LAPM, SIPPYMODEM_COMP_V42BIS, 0 },
+		{ 122, 2, true, 60, SIPPYMODEM_LAPM, SIPPYMODEM_COMP_V44, 0 },
+		/* Packets held: OK must wait for the last of them to leave. */
+		{ 21, 0, true, 60, SIPPYMODEM_RAW, SIPPYMODEM_COMP_NONE, 15 },
+		{ 122, 0, true, 60, SIPPYMODEM_LAPM, SIPPYMODEM_COMP_NONE, 15 },
 	};
 	EXPECT(sippymodem_finish_tx(NULL, 0) == SIPPYMODEM_INVALID);
 	for (unsigned profile = 0; profile < sizeof(profiles) / sizeof(profiles[0]); ++profile) {
@@ -1558,6 +1562,7 @@ static bool test_transmit_completion(void)
 		lc.compression_types = profiles[profile].compression;
 		lc.tx_capacity = 16;
 		lc.jitter_ms = profiles[profile].jitter_ms;
+		lc.transmit_hold_ms = profiles[profile].hold_ms;
 		lc.remote_clock = profiles[profile].caller_remote_clock;
 		lc.rx_capacity = 512;
 		struct sippymodem_line *caller = sippymodem_line_create(server, &lc);
@@ -1638,7 +1643,15 @@ static bool test_transmit_completion(void)
 		EXPECT(sippymodem_get_status(answerer, &remote) == SIPPYMODEM_OK && remote.carrier && remote.dte_mode == SIPPYMODEM_COMMAND);
 		EXPECT(sippymodem_get_status(caller, &local) == SIPPYMODEM_OK &&
 		       local.carrier && local.dte_mode == SIPPYMODEM_COMMAND);
-		/* No process step between OK and hangup: remote RX must retain its tail. */
+		/* Idle carrier goes on, and does not take the completion back. */
+		for (unsigned i = 0; i < 40; ++i) {
+			EXPECT(step(server, &now));
+			EXPECT(sippymodem_finish_tx(answerer, remote.generation) == SIPPYMODEM_OK);
+			size_t more;
+			enum sippymodem_result late = sippymodem_receive(caller, received + count, sizeof(received) - count, &more);
+			EXPECT(late == SIPPYMODEM_OK || late == SIPPYMODEM_AGAIN);
+			count += more;
+		}
 		EXPECT(sippymodem_hangup(answerer, remote.generation) == SIPPYMODEM_OK);
 		EXPECT(sippymodem_finish_tx(answerer, remote.generation) == SIPPYMODEM_CLOSED);
 		bool saw_receive_tail = false;

@@ -243,6 +243,7 @@ while transmission remains pending. Keep calling `process`, servicing receive
 bytes and polling completion. `OK` is idempotent: all accepted payload has been
 acknowledged by LAPM, or the raw encoder and modulator tail has been emitted.
 Raw completion cannot guarantee receipt by the remote application.
+With `transmit_hold_ms` set, `OK` also waits for the packets holding that tail to leave.
 V.21 and Bell 103 may accept answer-side input while the caller is still
 starting. That input stays queued until the startup mark interval finishes;
 even an empty completion waits for that interval before reporting completion.

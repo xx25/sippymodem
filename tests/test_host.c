@@ -319,6 +319,8 @@ static enum modem_core_result capture_clock_audio(
 	return MODEM_CORE_OK;
 }
 
+static unsigned int clock_fixture_hold_ms;
+
 static bool clock_fixture_open_call(struct clock_fixture *fixture,
 	unsigned int jitter_ms, bool early_media)
 {
@@ -344,6 +346,7 @@ static bool clock_fixture_open_call(struct clock_fixture *fixture,
 	config_init(&config);
 	config.media.jitter_buffer_ms = jitter_ms;
 	config.media.frame_duration_ms = 20;
+	config.media.transmit_hold_ms = clock_fixture_hold_ms;
 	fixture->host = modem_host_create(&config, NULL, NULL, &core);
 	size = sizeof(fixture->address);
 	CHECK(fixture->host != NULL &&
@@ -476,6 +479,60 @@ static bool test_paced_loss_does_not_hold_transmission(void)
 	      modem_host_step(fixture.host, 0, NULL, &frames) == MODEM_HOST_IDLE && frames == 0,
 	      "paced replacement call inherited clock state or renewed a burst");
 	clock_fixture_close(&fixture);
+	return true;
+}
+
+static unsigned int clock_fixture_received(const struct clock_fixture *fixture)
+{
+	uint8_t packet[RTP_HEADER_SIZE + CLOCK_FRAME_SAMPLES];
+	unsigned int count = 0;
+
+	while (recv(fixture->peer, packet, sizeof(packet), MSG_DONTWAIT) > 0)
+		count++;
+	return count;
+}
+
+/* The DSP finishes anywhere in the frame; the packets must not show it. */
+static bool test_held_packets_leave_evenly(void)
+{
+	static const unsigned int late_ms[] = { 0, 9, 3, 14, 1, 12, 6, 0, 13, 5 };
+	struct clock_fixture fixture;
+	size_t frames;
+
+	clock_fixture_hold_ms = 15;
+	bool opened = clock_fixture_open(&fixture, 60);
+	clock_fixture_hold_ms = 0;
+	CHECK(opened, "held fixture failed");
+	for (unsigned int tick = 0; tick < 60; ++tick) {
+		uint64_t due = UINT64_C(1000000000) + tick * UINT64_C(20000000);
+		/* Wider than any correction the source clock loop makes here. */
+		const uint64_t slack = UINT64_C(100000);
+		uint64_t done = due + slack +
+			late_ms[tick % (sizeof(late_ms) / sizeof(late_ms[0]))] * UINT64_C(1000000);
+
+		CHECK(clock_fixture_send(&fixture, tick), "held source failed");
+		CHECK(modem_host_step(fixture.host, done, NULL, &frames) == MODEM_HOST_OK &&
+		      frames == 1, "held frame %u was not produced", tick);
+		CHECK(clock_fixture_received(&fixture) == 0,
+		      "frame %u left when it was computed", tick);
+		uint64_t release = done + modem_host_wait_ns(fixture.host, done);
+		CHECK(release + slack >= due + UINT64_C(15000000) &&
+		      release <= due + UINT64_C(15000000) + slack,
+		      "frame %u released at %+lld us of its hold", tick,
+		      (long long)(release - due - UINT64_C(15000000)) / 1000);
+		CHECK(modem_host_step(fixture.host, release, NULL, &frames) == MODEM_HOST_IDLE &&
+		      frames == 0 && clock_fixture_received(&fixture) == 1,
+		      "frame %u was not released on time", tick);
+	}
+	/* DSP that outlasts the hold sends at once and does not move the rest. */
+	uint64_t due = UINT64_C(1000000000) + 60 * UINT64_C(20000000);
+	CHECK(clock_fixture_send(&fixture, 60) &&
+	      modem_host_step(fixture.host, due + UINT64_C(18000000), NULL, &frames) == MODEM_HOST_OK &&
+	      modem_host_wait_ns(fixture.host, due + UINT64_C(18000000)) == 0 &&
+	      modem_host_step(fixture.host, due + UINT64_C(18000000), NULL, &frames) == MODEM_HOST_IDLE &&
+	      clock_fixture_received(&fixture) == 1, "an overdue packet was held");
+	modem_host_destroy(fixture.host);
+	close(fixture.peer);
 	return true;
 }
 
@@ -1406,6 +1463,7 @@ int main(void)
 		{ "early-media clock handoff", test_early_media_clock_handoff },
 		{ "remote startup return path", test_remote_startup_qualifies_a_return_path },
 		{ "paced reordering", test_paced_reordering_keeps_transmit_running },
+		{ "held packets leave evenly", test_held_packets_leave_evenly },
 		{ "paced receive lead", test_paced_receive_lead },
 		{ "paced loss", test_paced_loss_does_not_hold_transmission },
 		{ "paced reserve and watchdog", test_paced_small_reserve_and_watchdog },

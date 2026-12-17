@@ -52,10 +52,12 @@ enum frame_clock_result receive_clock_take(struct receive_clock *clock, uint64_t
 	if (!clock->frames.running) frame_clock_start(&clock->frames, now_ns);
 	if (receive_clock_wait_ns(clock, now_ns) != 0) return FRAME_CLOCK_NOT_DUE;
 	clock->catching_up = now_ns - clock->frames.next_deadline_ns >= clock->frames.interval_ns;
+	uint64_t due = clock->frames.next_deadline_ns;
 	size_t frames;
 	enum frame_clock_result result = frame_clock_take_due(&clock->frames, now_ns, &frames);
 	if (result == FRAME_CLOCK_OK) {
 		(void)frame_pacer_take(&clock->ceiling, now_ns);
+		clock->frame_ns = due;
 		uint64_t interval = clock->frames.interval_ns;
 		clock->observation_elapsed_ns = interval > UINT64_MAX - clock->observation_elapsed_ns ?
 			UINT64_MAX : clock->observation_elapsed_ns + interval;

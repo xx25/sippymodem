@@ -28,6 +28,11 @@ void rtp_transmit_destroy(struct rtp_transmit *transmit);
 /* Copies the entire datagram. Rejection changes no bytes, clock or counters. */
 enum rtp_transmit_result rtp_transmit_queue(struct rtp_transmit *transmit,
 	const void *packet, size_t size, uint64_t now_ns);
+/* As above for a producer that knows its schedule: the packet leaves at due_ns,
+ * or at once when that has passed, and no clock is fitted to arrivals. Use one
+ * kind or the other between clears. */
+enum rtp_transmit_result rtp_transmit_queue_at(struct rtp_transmit *transmit,
+	const void *packet, size_t size, uint64_t due_ns);
 /* Borrowed head until sent/clear/destroy. Observation spends no pacing credit.
  * Commit only after successful socket send; a failed send retains the head. */
 const uint8_t *rtp_transmit_peek(const struct rtp_transmit *transmit,
