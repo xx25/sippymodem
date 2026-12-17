@@ -153,7 +153,7 @@ static bool detect_generated(enum test_codec codec)
 	struct v8_line_conditioner samplewise_line;
 	struct v8_line_conditioner observed_line;
 	/* A-law uses the G.191 one's-complement quantization intervals. */
-	static const uint16_t expected_energy[] = { 4680, 4637, 4686 };
+	static const uint16_t expected_energy[] = { 394, 389, 394 };
 	int16_t samples[73];
 	bool blocked_detected = false;
 	bool sample_detected = false;
@@ -218,7 +218,7 @@ static bool detect_generated(enum test_codec codec)
 		}
 		total += ARRAY_LENGTH(samples);
 	}
-	CHECK(blocked_detected && sample_detected && detection_sample == 8782 &&
+	CHECK(blocked_detected && sample_detected && detection_sample == 8486 &&
 	      memcmp(&blocked, &samplewise, sizeof(blocked)) == 0 &&
 	      v8_line_states_equal(&blocked_line, &samplewise_line) &&
 	      blocked.stage == V8_ANSAM_DETECTED &&
@@ -291,7 +291,7 @@ static bool test_detection_and_rejection(void)
 				   &detector, &detected) &&
 		      !detected &&
 		      detector.stage == V8_ANSAM_WAIT_MODULATION &&
-		      detector.modulation_energy <= 0x018f,
+		      detector.modulation_energy < 25,
 	      "unmodulated answer tone was accepted");
 	CHECK(run_synthetic_signal(2100, 20, 0.2, TEST_AMPLITUDE,
 				   &detector, &detected) &&
@@ -450,14 +450,19 @@ static bool test_interrupted_carrier(void)
 {
 	static const struct {
 		const char *name;
-		size_t resume_sample;
+		size_t stop_sample, resume_sample;
 		unsigned interruption_hz;
 		size_t earliest, latest;
 	} cases[] = {
-		{ "silence", 24000, 0, 0, 0 },
-		{ "V.21 mark", 24000, 1850, 0, 0 },
-		{ "returning carrier", 8000, 0, 16000, 20000 },
-		{ "10 ms gap", 4080, 0, 8000, 10000 },
+		/* Too short a burst to measure the envelope proves nothing. */
+		{ "silence", 2400, 24000, 0, 0, 0 },
+		{ "V.21 mark", 2400, 24000, 1850, 0, 0 },
+		{ "returning carrier", 2400, 8000, 0, 15500, 17500 },
+		{ "10 ms gap", 2400, 2480, 0, 8000, 9600 },
+		/* Once ANSam is recognized, at about 4250, a gap or the tone's end
+		 * only leaves Te to run: CM must not wait for a second burst. */
+		{ "gap after recognition", 4400, 8200, 0, 8400, 8700 },
+		{ "end after recognition", 4400, 24000, 0, 8400, 8700 },
 	};
 
 	for (enum test_codec codec = TEST_LINEAR; codec <= TEST_PCMA; ++codec) {
@@ -485,7 +490,7 @@ static bool test_interrupted_carrier(void)
 
 				CHECK(v8_ansam_generate(&generator, &sample, 1) == V8_ANSAM_OK,
 				      "interrupted ANSam generation");
-				if (clock >= 4000 && clock < cases[index].resume_sample)
+				if (clock >= cases[index].stop_sample && clock < cases[index].resume_sample)
 					sample = (int16_t)lround(TEST_AMPLITUDE * sin(TEST_TWO_PI *
 						cases[index].interruption_hz * clock / V8_ANSAM_SAMPLE_RATE));
 				sample = codec_round_trip(sample, codec);
@@ -507,6 +512,94 @@ static bool test_interrupted_carrier(void)
 			      "codec %u %s: stale or missing ANSam at %zu",
 			      codec, cases[index].name, detection);
 		}
+	}
+	return true;
+}
+
+/* A dropout or a level step in a plain answer tone holds energy at every low
+ * frequency, the envelope's included, but only in the cycles it touches. The
+ * same losses in ANSam must not hide it for long. */
+static bool test_dropouts_are_not_an_envelope(void)
+{
+	static const unsigned lengths_ms[] = { 5, 10, 20, 40, 60, 100, 300 };
+
+	for (unsigned modulated = 0; modulated < 2; ++modulated)
+		for (size_t length = 0; length < ARRAY_LENGTH(lengths_ms); ++length)
+			for (unsigned at_ms = 100; at_ms < 1000; at_ms += 35)
+				for (unsigned level = 0; level < 3; ++level) {
+					struct v8_ansam_detector detector;
+					struct v8_line_conditioner line;
+					size_t detection = 0;
+
+					if (modulated && lengths_ms[length] > 20)
+						continue;
+					CHECK(v8_ansam_detector_init(&detector) == V8_ANSAM_OK &&
+					      v8_line_conditioner_init(&line, V8_CALLING_STATION) ==
+						      V8_LINE_CONDITIONER_OK, "dropout fixture");
+					for (size_t n = 0; n < 2u * V8_ANSAM_SAMPLE_RATE && detection == 0; ++n) {
+						double time = (double)n / V8_ANSAM_SAMPLE_RATE;
+						double envelope = 1.0 + (modulated ? 0.2 : 0.0) *
+							cos(TEST_TWO_PI * 15.0 * time);
+						int16_t sample;
+						bool detected;
+
+						if (time * 1000. >= at_ms && time * 1000. < at_ms + lengths_ms[length])
+							envelope *= 0.5 * level;
+						sample = codec_round_trip((int16_t)lround(4600. * envelope *
+							sin(TEST_TWO_PI * 2100.0 * time)), TEST_PCMA);
+						CHECK(v8_ansam_detect(&detector, &line, &sample, 1, &detected) ==
+							      V8_ANSAM_OK, "dropout detection failed");
+						if (detected)
+							detection = n + 1;
+					}
+					CHECK(modulated ? detection != 0 && detection < 14000 : detection == 0,
+					      "%s with %u ms at level %u/2 from %u ms: detection at %zu",
+					      modulated ? "ANSam" : "plain tone", lengths_ms[length],
+					      level, at_ms, detection);
+				}
+	return true;
+}
+
+/* Quick Connect needs ANSam that lasts: a second of it, unbroken, and still
+ * modulated at the end. */
+static bool test_continued_ansam(void)
+{
+	static const struct {
+		const char *name;
+		double gap_at, gap, plain_after;
+		size_t earliest, latest;
+	} cases[] = {
+		{ "unbroken", 9.0, 0.0, 9.0, 8000, 9200 },
+		{ "60 ms gap at 0.6 s", 0.6, 0.06, 9.0, 13000, 14600 },
+		{ "ends at 0.9 s", 0.9, 9.0, 9.0, 0, 0 },
+		{ "plain after 0.55 s", 9.0, 0.0, 0.55, 0, 0 },
+	};
+
+	for (size_t index = 0; index < ARRAY_LENGTH(cases); ++index) {
+		struct v8_ansam_detector detector;
+		struct v8_line_conditioner line;
+		size_t detection = 0;
+
+		CHECK(v8_ansam_detector_init_continued(&detector) == V8_ANSAM_OK &&
+		      v8_line_conditioner_init(&line, V8_CALLING_STATION) ==
+			      V8_LINE_CONDITIONER_OK, "continued ANSam fixture");
+		for (size_t n = 0; n < 3u * V8_ANSAM_SAMPLE_RATE && detection == 0; ++n) {
+			double time = (double)n / V8_ANSAM_SAMPLE_RATE;
+			double envelope = 1.0 + (time < cases[index].plain_after ? 0.2 : 0.0) *
+				cos(TEST_TWO_PI * 15.0 * time);
+			bool gap = time >= cases[index].gap_at &&
+				time < cases[index].gap_at + cases[index].gap;
+			int16_t sample = codec_round_trip((int16_t)lround(gap ? 0.0 : 4600. *
+				envelope * sin(TEST_TWO_PI * 2100.0 * time)), TEST_PCMA);
+			bool detected;
+
+			CHECK(v8_ansam_detect(&detector, &line, &sample, 1, &detected) ==
+				      V8_ANSAM_OK, "continued ANSam detection failed");
+			if (detected)
+				detection = n + 1;
+		}
+		CHECK(detection >= cases[index].earliest && detection <= cases[index].latest,
+		      "continued ANSam, %s: detection at %zu", cases[index].name, detection);
 	}
 	return true;
 }
@@ -762,6 +855,8 @@ int main(void)
 		{ "envelope with channel flutter", test_envelope_with_channel_flutter },
 		{ "gain stability", test_gain_stability },
 		{ "interrupted carrier", test_interrupted_carrier },
+		{ "dropouts are not an envelope", test_dropouts_are_not_an_envelope },
+		{ "continued ANSam", test_continued_ansam },
 		{ "block validation", test_block_validation },
 		{ "filter recurrence", test_filter_recurrence },
 		{ "validation", test_validation },

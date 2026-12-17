@@ -16,9 +16,18 @@ enum {
 	V8_ANSAM_REVERSAL_SAMPLES =
 		V8_ANSAM_SAMPLE_RATE * 450 / 1000,
 	V8_ANSAM_BLOCK_SAMPLES = V8_LINE_BLOCK_SAMPLES,
-	/* Te is one second plus the 30 ms receiver margin. */
+	/* Te, from the recognition of ANSam to CM: half a second, the least V.8
+	 * allows (8.1.1), plus the 30 ms receiver margin. Answerers end ANSam two
+	 * to three seconds after they start it, often with a gap half a second
+	 * in, and give up on V.8 if they have not read two CMs by then. */
 	V8_ANSAM_POST_DETECT_DWELL_BLOCKS =
+		V8_ANSAM_SAMPLE_RATE / V8_ANSAM_BLOCK_SAMPLES / 2 + 60,
+	/* V.92 Quick Connect asks for ANSam lasting a second: before QC1, and
+	 * after it, where it declines. */
+	V8_ANSAM_CONTINUED_DWELL_BLOCKS =
 		V8_ANSAM_SAMPLE_RATE / V8_ANSAM_BLOCK_SAMPLES + 60,
+	/* 0.27 s of envelope is enough to tell ANSam from plain ANS. */
+	V8_ANSAM_MODULATION_CYCLES = 4,
 	/* The specified envelope peaks at 6/5 of its average amplitude. */
 	V8_ANSAM_MAX_AVERAGE_AMPLITUDE = INT16_MAX * 5 / 6,
 };
@@ -58,6 +67,9 @@ struct v8_ansam_dft {
 	uint16_t phase;
 	uint32_t real_accumulator;
 	uint32_t imaginary_accumulator;
+	/* The last whole envelope cycles, each on its own, newest first. */
+	int32_t cycle[V8_ANSAM_MODULATION_CYCLES][2];
+	uint16_t cycles;
 };
 
 /* The detector owns ANSam evidence while its caller supplies the continuous
@@ -73,6 +85,11 @@ struct v8_ansam_detector {
 	uint16_t modulation_energy;
 	enum v8_ansam_detector_stage stage;
 	bool signal_stable;
+	/* The envelope has been measured: what is left is Te, which neither a
+	 * gap in the tone nor its end restarts. */
+	bool envelope_confirmed;
+	/* The question is whether ANSam lasts, not whether it was sent. */
+	bool continued;
 };
 
 enum v8_ansam_result v8_ansam_generator_init(
@@ -83,6 +100,9 @@ enum v8_ansam_result v8_ansam_generate(
 	int16_t *samples, size_t count);
 
 enum v8_ansam_result v8_ansam_detector_init(
+	struct v8_ansam_detector *detector);
+/* Detect only ANSam that lasts a second unbroken. */
+enum v8_ansam_result v8_ansam_detector_init_continued(
 	struct v8_ansam_detector *detector);
 bool v8_ansam_detector_is_valid(
 	const struct v8_ansam_detector *detector);

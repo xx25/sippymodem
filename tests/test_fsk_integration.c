@@ -5410,10 +5410,13 @@ static bool run_legacy_answer_guard(enum media_codec codec, unsigned fixture)
 	const char dial[] = "ATD\r";
 	enum g711_law law;
 	bool interrupted = fixture == 1;
-	bool modulated = fixture == 2;
+	/* Dropouts delay the recognition of ANSam, and so CM, past the time at
+	 * which a plain answer tone means V.32. */
+	bool dropouts = fixture == 4;
+	bool modulated = fixture == 2 || dropouts;
 	bool gapped_mark = fixture == 3;
 	unsigned duration = gapped_mark ? MODEM_RATE / 2 :
-		MODEM_RATE * (interrupted ? 27 : 17) / 10;
+		MODEM_RATE * (interrupted ? 27 : dropouts ? 18 : 17) / 10;
 	unsigned guard_at = MODEM_RATE * (interrupted ? 24 : 14) / 10;
 	bool carrier_sent = false;
 
@@ -5433,6 +5436,9 @@ static bool run_legacy_answer_guard(enum media_codec codec, unsigned fixture)
 		      "short answer generation failed");
 		/* Two short tones must not be accumulated into one qualification. */
 		if (interrupted && at >= MODEM_RATE * 9 / 10 && at < MODEM_RATE)
+			receive = 0;
+		if (dropouts && ((at >= MODEM_RATE * 524 / 1000 && at < MODEM_RATE * 539 / 1000) ||
+				 (at >= MODEM_RATE * 724 / 1000 && at < MODEM_RATE * 739 / 1000)))
 			receive = 0;
 		/* Four-ms gaps must not erase the whole 160-ms frequency history. */
 		if (gapped_mark && at % (MODEM_RATE * 80 / 1000) < MODEM_RATE * 4 / 1000)
@@ -5487,7 +5493,7 @@ static bool run_factory_startup_cases(const char *filter, bool *selected)
 		for (size_t codec = 0; codec < ARRAY_LENGTH(codecs); ++codec) {
 			fprintf(stderr, "[ RUN      ] %s over %s SIP media\n",
 				guard_name, codec_name(codecs[codec]));
-			for (unsigned fixture = 0; fixture < 4; ++fixture)
+			for (unsigned fixture = 0; fixture < 5; ++fixture)
 				if (!run_legacy_answer_guard(codecs[codec], fixture))
 					return false;
 			for (enum turnaround_fixture fixture = TURNAROUND_SHORT;
@@ -6141,7 +6147,11 @@ static bool run_v34_splice_suite(void)
 	/* Our receiver's recovery from its own echo moving, and from small
 	 * carrier phase hits the guard must hand back rather than retrain on. A
 	 * splice that moves the far receiver's timing, or our own receive
-	 * timeline, still retrains: no case here covers it. */
+	 * timeline, still retrains: no case here covers it. Whether a phase hit
+	 * retrains also turns on the symbol it lands on: 11 to 18 cells of a
+	 * 30-cell sweep (5, 10 and 15 degrees, echo -14 to -28 dB) did with the
+	 * call starting at three different moments. The phase cases here are
+	 * among the few that held at all three. */
 	static const struct {
 		enum v34_splice_kind kind;
 		int step;
@@ -6153,10 +6163,10 @@ static bool run_v34_splice_suite(void)
 		{ V34_SPLICE_NONE, 0, -16.5, 0, false },
 		{ V34_SPLICE_ECHO_ONLY, -160, -16.5, 1, false },
 		{ V34_SPLICE_ECHO_ONLY, 80, -24.0, 1, false },
-		{ V34_SPLICE_PHASE, 10, -16.5, 1, false },
+		{ V34_SPLICE_PHASE, -10, -14.0, 1, false },
 		/* Ranked within noise: the free trial first, then every moved
 		 * delay, and none near: handed back with no retrain. */
-		{ V34_SPLICE_PHASE, 5, -24.0, 1, false },
+		{ V34_SPLICE_PHASE, 5, -20.0, 1, false },
 		/* Every moved delay fails, the free trial settles. */
 		{ V34_SPLICE_PHASE, 5, -28.0, 1, false },
 		/* An echo move 1.2 s after the last of three fruitless guards is

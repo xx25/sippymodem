@@ -602,7 +602,7 @@ static bool qc_fallback(enum g711_law law, bool impaired, unsigned variant)
 		.lapm = true, .signal.qts_index = 8,
 	};
 	uint8_t information[V8_MAX_INFORMATION_OCTETS], bit = 1;
-	size_t count, after_qc = 0, sent = 0, ack_at = 0;
+	size_t count, after_qc = 0, sent = 0, ack_at = 0, qc1_at = 0;
 	uint32_t noise = 0xd982457;
 	bool refused = false;
 
@@ -631,6 +631,12 @@ static bool qc_fallback(enum g711_law law, bool impaired, unsigned variant)
 			calling.state == V8_CALLING_SEND_QC1;
 		bool pending = calling.qc_enabled;
 
+		/* V.92 9.2.1.1, 9.2.2.1: a second of ANSam before QC1. */
+		if (calling.state == V8_CALLING_SEND_QC1 && qc1_at == 0) {
+			qc1_at = clock;
+			CHECK(qc1_at >= V8_ANSAM_SAMPLE_RATE && qc1_at <= V8_ANSAM_SAMPLE_RATE * 23 / 20,
+			      "QC1 began %zu samples into ANSam", qc1_at);
+		}
 		if (!initial && after_qc == 0)
 			after_qc = clock;
 		size_t age = initial ? 0 : clock - after_qc;

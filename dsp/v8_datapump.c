@@ -33,8 +33,8 @@ enum {
 		V32_STARTUP_SYMBOL_RATE,
 	LEGACY_ANSWER_SAMPLES = 5 * MODEM_RATE,
 	LEGACY_GAP_SAMPLES = MODEM_RATE * 75 / 1000,
-	/* V.32 5.4.1 requires at least one second of ANS. Leave ANSam's
-	 * one-second Te detector time to finish before selecting legacy V.32. */
+	/* V.32 5.4.1 requires at least one second of ANS. Leave the ANSam
+	 * detector time to finish before selecting legacy V.32. */
 	LEGACY_ANS_SAMPLES = MODEM_RATE * 3 / 2,
 };
 
@@ -1012,7 +1012,10 @@ static int observe_legacy_answer(struct v8_datapump *datapump, const int16_t *re
 	else if (datapump->high_tone_samples >= MODEM_RATE * 160 / 1000) {
 		uint64_t cycles = (uint64_t)datapump->high_tone_crossings * MODEM_RATE;
 		tone = cycles < (uint64_t)datapump->high_tone_samples * 2238 ? 2 : 1;
-	} else if (!exchanging && datapump->answer_tone_samples >= LEGACY_ANS_SAMPLES)
+	} else if (!exchanging && datapump->answer_tone_samples >= LEGACY_ANS_SAMPLES &&
+		   /* Recognized as ANSam, the tone is V.8's: CM follows Te, which
+		    * dropouts can carry past this limit. */
+		   !datapump->handshake.calling.answer_signal.envelope_confirmed)
 		tone = 0;
 	if (tone != LEGACY_TONE_COUNT) {
 		enum DP_ID id = legacy_id(datapump, legacy_tones[tone].id);

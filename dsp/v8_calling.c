@@ -252,6 +252,9 @@ enum v8_calling_result v8_calling_enable_quick_connect(
 		return V8_CALLING_INVALID_ARGUMENT;
 	if (!v92_qc1_receiver_init(&calling->qc_receiver))
 		return V8_CALLING_INVALID_ARGUMENT;
+	/* V.92 9.2.1.1, 9.2.2.1: QC1 follows a second of ANSam. */
+	if (v8_ansam_detector_init_continued(&calling->answer_signal) != V8_ANSAM_OK)
+		return V8_CALLING_INVALID_ARGUMENT;
 	calling->qc_request = *request;
 	calling->qc_enabled = true;
 	calling->cm_retry.decided = true;
@@ -410,8 +413,9 @@ static enum v8_calling_result send_qc_sample(
 
 	if (v8_fsk_can_accept_bit(&calling->fsk)) {
 		if (calling->qc_bit_index == v92_qc1_bit_count(&calling->qc_request)) {
-			/* Refusal needs fresh ANSam evidence after QC1d. */
-			if (v8_ansam_detector_init(&calling->answer_signal) != V8_ANSAM_OK)
+			/* Refusal needs fresh ANSam evidence after QC1d, and more
+			 * than the rest of the tone QC1d was sent over. */
+			if (v8_ansam_detector_init_continued(&calling->answer_signal) != V8_ANSAM_OK)
 				return V8_CALLING_INVALID_ARGUMENT;
 			enter_state(calling, V8_CALLING_EXCHANGE_MENUS);
 			return exchange_menu_sample(calling, receive, transmit);

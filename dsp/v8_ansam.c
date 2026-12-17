@@ -9,6 +9,7 @@
 #include "sample_math.h"
 
 #include <limits.h>
+#include <string.h>
 
 static int16_t cycle_cosine_q14(uint8_t index)
 {
@@ -113,7 +114,11 @@ enum {
 	V8_ANSAM_TONE_LOW_THRESHOLD = 0x05dc,
 	V8_ANSAM_TONE_ENERGY_POLE_Q14 = 0x3c2e,
 	V8_ANSAM_TONE_ENERGY_GAIN_Q14 = 0x706d,
-	V8_ANSAM_MODULATION_ENERGY_THRESHOLD = 0x018f,
+	/* Measured over whole envelope cycles only, where the tone's own level
+	 * and its slow changes cancel. Over V8_ANSAM_MODULATION_CYCLES, ANSam on
+	 * recorded calls has 219 and more, and a 2100-Hz tone with or without
+	 * 8% level flutter under 10. */
+	V8_ANSAM_MODULATION_ENERGY_THRESHOLD = 100,
 	V8_ANSAM_DFT_PHASE_MASK = 0x3fff,
 	V8_ANSAM_DFT_PHASE_STEP =
 		(V8_ANSAM_MODULATION_HZ * (V8_ANSAM_DFT_PHASE_MASK + 1) +
@@ -163,6 +168,16 @@ enum v8_ansam_result v8_ansam_detector_init(
 		return V8_ANSAM_INVALID_ARGUMENT;
 	*detector = initialized;
 	return V8_ANSAM_OK;
+}
+
+enum v8_ansam_result v8_ansam_detector_init_continued(
+	struct v8_ansam_detector *detector)
+{
+	enum v8_ansam_result result = v8_ansam_detector_init(detector);
+
+	if (result == V8_ANSAM_OK)
+		detector->continued = true;
+	return result;
 }
 
 /* Each product is floored and wrapped separately before subtraction. Keep
@@ -291,6 +306,15 @@ static void accumulate_modulation(
 		dft->phase = (uint16_t)(
 			(dft->phase + V8_ANSAM_DFT_PHASE_STEP) &
 			V8_ANSAM_DFT_PHASE_MASK);
+		if (dft->phase < V8_ANSAM_DFT_PHASE_STEP) {
+			memmove(dft->cycle[1], dft->cycle[0],
+				sizeof(dft->cycle) - sizeof(dft->cycle[0]));
+			dft->cycle[0][0] = wrap_s32_from_u32(dft->real_accumulator);
+			dft->cycle[0][1] = wrap_s32_from_u32(dft->imaginary_accumulator);
+			dft->real_accumulator = dft->imaginary_accumulator = 0;
+			if (dft->cycles != UINT16_MAX)
+				dft->cycles++;
+		}
 		phase_index = (uint8_t)(dft->phase >> 6);
 		cosine = cycle_cosine_q14(phase_index);
 		phase_index = (uint8_t)(phase_index + 64u);
@@ -303,12 +327,31 @@ static void accumulate_modulation(
 	}
 }
 
+/* Energy of the last whole cycles together, or zero unless every one of them
+ * carries its share. A gap or a step in an unmodulated tone has plenty of
+ * energy at the envelope frequency, but in one cycle or two. */
 static uint16_t modulation_energy(const struct v8_ansam_dft *dft)
 {
-	int32_t real = arithmetic_shift_right_u32(
-		dft->real_accumulator << 1, 16);
-	int32_t imaginary = arithmetic_shift_right_u32(
-		dft->imaginary_accumulator << 1, 16);
+	uint32_t sum[2] = { 0, 0 };
+
+	if (dft->cycles < V8_ANSAM_MODULATION_CYCLES)
+		return 0;
+	for (unsigned k = 0; k < V8_ANSAM_MODULATION_CYCLES; ++k)
+		for (unsigned part = 0; part < 2; ++part)
+			sum[part] += (uint32_t)dft->cycle[k][part];
+	const int64_t total[2] = { wrap_s32_from_u32(sum[0]), wrap_s32_from_u32(sum[1]) };
+	const int64_t power = total[0] * total[0] + total[1] * total[1];
+
+	for (unsigned k = 0; k < V8_ANSAM_MODULATION_CYCLES; ++k) {
+		int64_t along = dft->cycle[k][0] * total[0] + dft->cycle[k][1] * total[1];
+
+		/* A quarter of an equal share: the least cycle of ANSam has had
+		 * 0.57 of one on calls, that of a broken plain tone 0.05. */
+		if (along < power / (4 * V8_ANSAM_MODULATION_CYCLES))
+			return 0;
+	}
+	int32_t real = arithmetic_shift_right_u32(sum[0] << 1, 16);
+	int32_t imaginary = arithmetic_shift_right_u32(sum[1] << 1, 16);
 	/* These shifted words fit signed 16 bits; their combined power can be 2^31. */
 	uint32_t energy = sample_pair_power_s16((int16_t)real, (int16_t)imaginary);
 	return (uint16_t)arithmetic_shift_right_u32(energy, 16);
@@ -321,8 +364,14 @@ static bool process_block(
 {
 	enum v8_ansam_detector_stage stage = detector->stage;
 	const int16_t *samples = block->samples;
+	const uint16_t dwell = detector->continued ?
+		V8_ANSAM_CONTINUED_DWELL_BLOCKS : V8_ANSAM_POST_DETECT_DWELL_BLOCKS;
+	/* Until the envelope is measured, or throughout if the tone has to
+	 * continue, losing the carrier starts over. */
+	const bool carrier_needed = detector->continued || !detector->envelope_confirmed;
 
-	if (block->gain_reset && stage == V8_ANSAM_WAIT_MODULATION) {
+	if (block->gain_reset && stage == V8_ANSAM_WAIT_MODULATION && carrier_needed) {
+		detector->envelope_confirmed = false;
 		detector->stage = V8_ANSAM_WAIT_CARRIER;
 		detector->carrier_loss_blocks = 0;
 		detector->modulation_energy = 0;
@@ -349,36 +398,50 @@ static bool process_block(
 			detector->stage = V8_ANSAM_WAIT_MODULATION;
 			detector->dwell_blocks = 0;
 			detector->modulation_energy = 0;
+			detector->modulation = (struct v8_ansam_dft){ 0 };
 		}
 		return true;
 	}
 	if (stage != V8_ANSAM_WAIT_MODULATION)
 		return true;
 
-	/* Continue observing carrier while the modulation evidence accumulates. */
-	(void)detect_carrier(&detector->tone, samples);
-	if ((int16_t)detector->tone.filtered_energy <=
-	    V8_ANSAM_TONE_LOW_THRESHOLD) {
-		if (++detector->carrier_loss_blocks == V8_ANSAM_CARRIER_LOSS_BLOCKS)
-			return v8_ansam_detector_init(detector) == V8_ANSAM_OK;
-	} else {
-		detector->carrier_loss_blocks = 0;
+	if (carrier_needed) {
+		(void)detect_carrier(&detector->tone, samples);
+		if ((int16_t)detector->tone.filtered_energy <=
+		    V8_ANSAM_TONE_LOW_THRESHOLD) {
+			if (++detector->carrier_loss_blocks ==
+			    V8_ANSAM_CARRIER_LOSS_BLOCKS)
+				return (detector->continued ?
+					v8_ansam_detector_init_continued(detector) :
+					v8_ansam_detector_init(detector)) == V8_ANSAM_OK;
+		} else {
+			detector->carrier_loss_blocks = 0;
+		}
+
+		uint16_t cycles = detector->modulation.cycles;
+		update_signal_stability(detector, conditioner->gain);
+		if (detector->signal_stable)
+			accumulate_modulation(&detector->modulation, samples);
+		if (detector->modulation.cycles != cycles) {
+			detector->modulation_energy =
+				modulation_energy(&detector->modulation);
+			detector->envelope_confirmed = detector->modulation_energy >
+				V8_ANSAM_MODULATION_ENERGY_THRESHOLD;
+			/* Te runs from recognition, which happens once; a tone that
+			 * has to last is timed from its start. */
+			if (!detector->continued && detector->envelope_confirmed)
+				detector->dwell_blocks = 0;
+		}
 	}
-	update_signal_stability(detector, conditioner->gain);
-	if (detector->signal_stable)
-		accumulate_modulation(&detector->modulation, samples);
-	detector->dwell_blocks++;
-	if (detector->dwell_blocks <=
-	    V8_ANSAM_POST_DETECT_DWELL_BLOCKS)
+	if (detector->dwell_blocks <= dwell)
+		detector->dwell_blocks++;
+	if (!detector->envelope_confirmed || detector->dwell_blocks <= dwell)
 		return true;
-	detector->modulation_energy = modulation_energy(&detector->modulation);
 	if (v8_line_conditioner_set_gain_mode(
 		    conditioner, V8_LINE_GAIN_FROZEN) !=
 	    V8_LINE_CONDITIONER_OK)
 		return false;
-	if (detector->modulation_energy >
-	    V8_ANSAM_MODULATION_ENERGY_THRESHOLD)
-		detector->stage = V8_ANSAM_DETECTED;
+	detector->stage = V8_ANSAM_DETECTED;
 	return true;
 }
 
