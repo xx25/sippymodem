@@ -7,6 +7,7 @@
 - [Terminal-server integration and huntgroups](terminal-server-integration.md)
 - [Raw DS0 / DOVBS](ds0.md)
 - [Media clocking and buffering](media-clock.md)
+- [V.34 line recovery in data mode and its log lines](v34-line-recovery.md)
 - [Rates and processing performance](performance.md)
 - [Testing and interoperability](testing.md)
 - [Memory checks](memory-check.md)

@@ -1,0 +1,175 @@
+# V.34 line recovery in data mode
+
+A VoIP path can drop or repeat whole blocks of audio, 10 or 20 ms at a time,
+while the RTP numbering stays intact. Packet counters show nothing. This page
+says what the modem does about it during a V.34 data connection, in the order
+the steps act, and how to read their lines in the log.
+
+Every line below is a `diag` line: `diag t=<seconds into the call> <word> …`.
+
+## What a cut does
+
+- **Toward us.** The far signal and our own echo in it jump together. The
+  receiver's symbol clock, carrier and mapping-frame count are off by the
+  cut. Where the cut is a whole number of symbols the loops settle again, the
+  frame count stays wrong and every frame is garbage.
+- **Toward the peer.** The far hybrid returns what the far end played, so our
+  echo moves in what we receive, and the peer's receiver takes the same jump.
+  Ours can be put right here; the peer often stops reading us while we still
+  read it.
+
+One measured case: a path whose far clock runs 25 ppm slow loses 10 ms of
+our audio every 394 s and adds 20 ms to the incoming audio every 788 s.
+
+## The steps
+
+### 1. Receive timeline repair
+
+`dsp/pcm/v34_timeline_repair.c`. A link that delivered valid HDLC frames and
+stops doing so is tried: the newest receiver state proven good by later
+frames is coasted over the gap once for each plausible cut, up to four 10 ms
+steps either way, and all of them decode the same new audio. Where the echo
+now sits is measured apart. The trial that yields valid frames with the
+lowest trellis path growth replaces the receiver. It needs frames, so it
+cannot act before error control is up or on a call without it.
+
+| Line | Meaning |
+| --- | --- |
+| `rx-cut-trial silent_ms= echo_delay= guard=` | trials started |
+| `rx-cut-repair shift= echo= ms= good= bad=` | receiver replaced; `shift` and `echo` in ms, positive for repeated audio |
+| `rx-cut-recovered ms=` | the live receiver came back by itself |
+| `rx-cut-unresolved …` | no trial fitted; nothing changed |
+
+### 2. Splice guard
+
+`dsp/pcm/v34_datapump.c`, only on a call with an active echo model. When the
+decision error jumps (the fast average against the slow one, confirmed over
+eight decisions), the guard ranks nine echo delays, the present one and
+10 to 40 ms either way, by residual energy over 125 ms. It then tries them
+best first with taps and carrier put back to before the disturbance, and
+keeps the delay under which the error settles (fast below 1.6 times slow).
+
+| Line | Meaning |
+| --- | --- |
+| `splice-trigger fast= slow= echo_delay=` | guard started |
+| `splice-rank first= second= margin=` | the two best delays and how clearly the first won |
+| `splice-verify shift= …` | one delay under test |
+| `splice-release shift= ms= tried=` | settled; `shift` is the echo move in ms, `+0` when nothing moved |
+| `splice-fail`, `splice-unresolved` | not settled; with ` supervisor=retrain` the line goes to recovery |
+| `splice-abandon` | something else took the receiver meanwhile |
+| `splice-superseded ms=` | a timeline repair replaced the receiver during the guard |
+| `splice-watch …` | periodic state of the watcher, for tuning |
+
+Known weakness: with an echo about 30 dB below the signal a misplaced echo
+lifts the error by less than the 1.6 limit, and the guard lets the line go as
+settled (seen once, 2026-12-18).
+
+### 3. Peer probe
+
+`src/modem_ec.c`. After the guard settles on a moved delay the peer is asked
+at once whether it still reads us: LAPM polls outside T401 and its retry
+count. A supervisory Final answers the question.
+
+| Line | Meaning |
+| --- | --- |
+| `peer-probe start window_ms= verdict_ms=` | polls going out |
+| `peer-probe heard ms= polls=` | the peer answered |
+| `peer-probe silent ms=` | no answer within the verdict time: the peer is deaf to us |
+| `peer-probe unanswered polls=` | polls waited a whole window without a Final; information flows again |
+| `peer-probe dropped ms=` | LAPM left data transfer, began its own recovery or met flow control |
+| `peer-probe cancelled ms=` | a new guard took the receiver before the answer |
+
+### 4. Resync
+
+A silent probe starts a rate renegotiation that offers the present rates
+(V.34 clause 11.6: it "can also be used to resynchronize the receiver without
+going through a complete retrain"). We send S, S̄, 512 symbols of four-point
+TRN, MP, MP′, E and B1; the peer answers in kind. In the bench the link is
+without data for about 3 s instead of about 9 s.
+
+The whole training still follows when:
+
+- the peer's S has not come within 1 s plus one round trip;
+- the exchange fails;
+- no supervisory Final arrives within 2 s plus two round trips of online time
+  afterwards. The peer can answer S and MP, which are sent on four points,
+  and still not read our data. A second poll goes out at half that time. The
+  clock stands still while the guard holds the receiver or audio is erased,
+  for at most as long again.
+
+While that last verdict is owed, any recovery we start is the whole training,
+and LAPM's own recovery allowance is renewed so that it polls at once when
+the link resumes. No resync is tried when either side's INFO0 marks a CME
+modem.
+
+| Line | Meaning |
+| --- | --- |
+| `resync-done s_ms=` | exchange complete; the peer's S came after `s_ms` |
+| `resync-failed s=none` | no S from the peer in time |
+| `resync-failed s_ms=` | S came, the exchange failed later |
+| `resync-heard ms=` | a Final arrived `ms` after the link resumed |
+| `resync-unheard ms=` | none arrived; the whole training starts |
+
+### 5. Rate change and retrain
+
+A quality loss or a failed guard asks for a lower receive rate through the
+same short exchange, and the whole training if that is refused.
+
+Every time the link leaves data mode is logged, a short exchange as well as
+the whole training:
+
+`retrain-start n= by=<cause> rate=<tx>/<rx> … rx_age_ms=`, then
+`retrain-end n= took_ms= rate=` or `retrain-abandoned`.
+
+`took_ms` tells them apart: about a second for a short exchange, seven or
+more for the whole training. A resync that gives way to the whole training
+before the link is back shows as one long entry.
+
+| `by=` | Who asked |
+| --- | --- |
+| `quality` | the data-quality supervisor |
+| `splice-guard` | a guard that did not settle |
+| `peer-probe` | a silent probe: the resync, and the whole training if the resync fails |
+| `resync-unheard` | the verdict after a resync |
+| `lapm-recovery` | LAPM, after its own retries |
+| `call` | the peer |
+| `dte` | the application (`ATO1` and the like) |
+| `datapump` | no cause was recorded within a second |
+
+## Per-call totals
+
+`link`, `link-r` (after a retrain), `link-pre` (before one) and `link-end`
+give the rates and the frame counters since the last such line. The `end`
+line closes the call:
+
+`end local= retrains= … splices= splice_fails= probes= probe_silent=
+[rx_cuts=] [resyncs=] [resync_fails=] reason=`
+
+`retrains` counts the `retrain-start` lines, short exchanges included.
+`rx_cuts`, `resyncs` and `resync_fails` appear only when not zero. A resync
+counts as failed when the whole training had to follow it.
+
+## V.42 detection
+
+`v42-detect ec= answer= matched= text= ms= bits= zeros= why=` is written once
+per call, at hang-up if detection never finished. `why` is `flags`, `adp`
+(as caller), `odp` (as answerer), `text`, `v14`, `timeout` or `hangup`.
+Above 2400 bit/s four adjacent flags are needed to take the peer as already
+in the protocol phase; two turn up in the random bits of a disturbed line
+about every two seconds at 33 600 bit/s. Up to 2400 bit/s two are kept.
+
+## Open points
+
+- A timing loop frozen by the quality supervisor stays frozen through a
+  short exchange, while the restarted supervisor believes it free. Freeing
+  it at data start made the bench's far end lose the line two seconds
+  later, so it was left.
+- After two recoveries in a row without a Final, LAPM keeps its old enquiry
+  and sends nothing until T401 runs out. Renewed on the resync path only.
+- Our receiver alone does not answer a peer's renegotiation S after an
+  81-sample cut; the whole modem did after 170.
+- Whether hardware modems answer the resync in the field was known from one
+  USR Courier call when this was written.
+
+The bench that exercises all of this is described under
+[Splice bench](testing.md#splice-bench).

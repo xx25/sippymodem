@@ -6200,7 +6200,7 @@ static bool run_v34_splice_study(void)
 				return false;
 		}
 	}
-	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-9, a, b)", kinds);
+	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-9, a-d)", kinds);
 	return true;
 }
 

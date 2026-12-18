@@ -187,6 +187,32 @@ manifests retain `reference_name`, and each run has its own artifact directory.
 An occupied callback port fails setup before the reference is asked to call
 back. Existing single-modem configurations keep the default callback port 5060.
 
+## Splice bench
+
+`make -C tests run-integration-splice` (`V34_SPLICE_SUITE=1`) connects two
+whole modems through a simulated line with a far hybrid and applies one
+disturbance in data mode: an echo move, a cut in one direction, a noise
+burst, a carrier phase hit, or a cut that leaves the far end deaf. Each case
+checks the data, the retrain and resync counts and the time without data.
+`make test` includes it. What the modem does in these cases is described in
+[V.34 line recovery](v34-line-recovery.md).
+
+`V34_SPLICE_STUDY=<kinds>` runs chosen kinds without the suite's limits and
+prints one result line each. A kind is one character: `0` none, `1` echo
+only, `2` toward the far end, `3` toward us, `4` burst, `5` level, `6` peer
+retrain, `7` phase hit, `8` bursts then an echo move, `9` far end left
+deaf, `a` cut toward us with the echo unmoved, `b` echo moves twice, `c`
+far end still deaf after the resync, `d` as `c` and the far end retrains
+by itself. An empty value runs all of them.
+
+| Setting | Meaning |
+| --- | --- |
+| `V34_SPLICE_STEPS` | cut sizes in samples, comma separated; default `160,-160` |
+| `V34_SPLICE_ECHO_DB` | echo level; default `-16.5` |
+| `V34_SPLICE_MS` | the AT command that selects the modulation; default `AT+MS=34,0,2400,33600` |
+| `V34_SPLICE_FLOOR` | noise floor of the line |
+| `V34_SPLICE_DIAG` | print both modems' `diag` lines |
+
 ## Recording replay
 
 Large recordings stay outside Git. Inputs below are 8-kHz signed 16-bit
