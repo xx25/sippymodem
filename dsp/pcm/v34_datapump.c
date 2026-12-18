@@ -96,6 +96,14 @@ enum {
 	SPLICE_GUARD_TAP_LAG = V34_ADAPTIVE_EQUALIZER_CARRIER_HISTORY,
 };
 
+/* A peer can answer a resync's S and MP, which are sent on four points, and
+ * still not read our data. LAPM asks it at once on resuming, and again a
+ * T401 later; with no answer it would end the call after five. So the
+ * resync gives the peer two seconds and two round trips of online time to
+ * acknowledge anything, and failing that hands the line to the whole
+ * training while the call can still be saved. */
+#define RESYNC_VERDICT_SAMPLES (MODEM_RATE * 2u)
+
 /* A ranking is clear when its winner beats the runner-up's residual energy
  * by this factor: measured, a weak echo's misranks win by 0.12% at most, a
  * -16.5 dB echo by 2% or more. The margin shrinks with the echo; below it
@@ -218,6 +226,22 @@ struct v34_datapump {
 	struct v34_timeline_repair timeline;
 	/* The trials voided a running peer probe: probe again after them. */
 	bool timeline_probe_owed;
+	/* A resync is under way and has not turned into the whole training. */
+	bool resync_running;
+	/* A resync completed and the peer has yet to show that it reads us
+	 * again, by moving modem_ec_heard off resync_heard. It has
+	 * resync_verdict_samples of online time left for that; another short
+	 * exchange meanwhile, the peer's or ours, starts the time afresh, and a
+	 * whole training settles the matter. */
+	bool resync_verdict_owed;
+	/* The second poll of the window has gone out. */
+	bool resync_repolled;
+	/* Online time the window stood still because we could not have heard
+	 * an answer; it may not stand still for longer than it runs. */
+	uint32_t resync_verdict_paused;
+	uint32_t resync_verdict_samples;
+	uint32_t resync_verdict_total;
+	uint32_t resync_heard;
 	struct v34_call call;
 	struct v34_data_quality data_quality;
 	struct training_session training;
@@ -635,21 +659,82 @@ static int delete_v34(struct dp *dp)
 
 static void splice_watch_report(struct v34_datapump *datapump);
 
-static int start_local_recovery(struct v34_datapump *datapump, bool prefer_downshift)
+/* The peer answered, or a whole training takes the question over. */
+static void resync_verdict_end(struct v34_datapump *datapump)
+{
+	datapump->resync_verdict_owed = false;
+	datapump->resync_repolled = false;
+	datapump->resync_verdict_paused = 0u;
+	datapump->resync_verdict_samples = 0u;
+}
+
+/* Whether the peer has shown that it reads us since the window was armed. */
+static bool resync_verdict_heard(const struct v34_datapump *datapump)
+{
+	uint32_t heard;
+
+	return modem_ec_heard(datapump->dp.modem, &heard) &&
+	       heard != datapump->resync_heard;
+}
+
+/* The link is up after a short exchange with the question still open: the
+ * peer gets the whole time again from here. */
+static void resync_verdict_arm(struct v34_datapump *datapump)
+{
+	if (!modem_ec_heard(datapump->dp.modem, &datapump->resync_heard)) {
+		/* No LAPM link to ask. */
+		resync_verdict_end(datapump);
+		return;
+	}
+	datapump->resync_verdict_owed = true;
+	datapump->resync_repolled = false;
+	datapump->resync_verdict_paused = 0u;
+	datapump->resync_verdict_total = RESYNC_VERDICT_SAMPLES +
+		2u * datapump->call.round_trip_delay_samples;
+	datapump->resync_verdict_samples = datapump->resync_verdict_total;
+}
+
+/* What we start when the line needs putting right from our side. */
+enum local_recovery {
+	/* The whole training again, from the tones on. */
+	LOCAL_RECOVERY_RETRAIN,
+	/* The short exchange, asking the peer for a lower rate toward us. */
+	LOCAL_RECOVERY_DOWNSHIFT,
+	/* The short exchange at the present rates, for a peer that lost us. */
+	LOCAL_RECOVERY_RESYNC,
+};
+
+static int start_local_recovery(struct v34_datapump *datapump, enum local_recovery recovery)
 {
 	struct training_session training;
 	struct v34_call call;
 	enum v34_call_result result;
-
 	if (!training_session_is_online(&datapump->training))
 		return -1;
+	/* Its answer may have come in this very block. */
+	if (datapump->resync_verdict_owed && resync_verdict_heard(datapump))
+		resync_verdict_end(datapump);
+	/* A resync the peer has not confirmed, and the line needs more: no
+	 * second short exchange on it, whoever asks. */
+	bool unconfirmed = datapump->resync_verdict_owed;
+
+	if (unconfirmed)
+		recovery = LOCAL_RECOVERY_RETRAIN;
 	splice_watch_report(datapump);
 	training = datapump->training;
 	call = datapump->call;
-	result = prefer_downshift ? v34_call_downshift_receive(&call) :
+	result = recovery == LOCAL_RECOVERY_DOWNSHIFT ? v34_call_downshift_receive(&call) :
+		recovery == LOCAL_RECOVERY_RESYNC ? v34_call_resync(&call) :
 		v34_call_start_retrain(&call);
-	if (result == V34_CALL_NO_COMMON_RATE)
+	/* No lower rate to ask for, or a receiver in no state to follow the
+	 * short exchange (its input erased, say): the whole training it is,
+	 * whatever the refusal, since the line needs one of the two. */
+	bool resync = recovery == LOCAL_RECOVERY_RESYNC && result == V34_CALL_OK;
+
+	if (recovery != LOCAL_RECOVERY_RETRAIN && result != V34_CALL_OK) {
+		call = datapump->call;
 		result = v34_call_start_retrain(&call);
+	}
 	if (result != V34_CALL_OK ||
 	    training_session_start_retrain(
 		    &training, TRAINING_LOCAL_RETRAIN) !=
@@ -661,6 +746,16 @@ static int start_local_recovery(struct v34_datapump *datapump, bool prefer_downs
 	datapump->missing_carrier_samples = 0;
 	datapump->carrier_recovery_samples = 0;
 	datapump->retrain_carrier_acquired = false;
+	datapump->resync_running = resync;
+	if (resync)
+		modem_diag_resync(datapump->dp.modem, false);
+	if (unconfirmed) {
+		/* The link resumed after this training has to ask the peer at
+		 * once, not wait out the T401 of the resync's own enquiry. */
+		resync_verdict_end(datapump);
+		modem_diag_resync(datapump->dp.modem, true);
+		modem_ec_renew_recovery(datapump->dp.modem);
+	}
 	return 0;
 }
 
@@ -675,7 +770,7 @@ static int retrain_v34(struct dp *dp)
 	 * the modem wrapper will report CONNECT when this generation completes. */
 	if (training_session_is_retraining(&datapump->training))
 		return 0;
-	return start_local_recovery(datapump, false);
+	return start_local_recovery(datapump, LOCAL_RECOVERY_RETRAIN);
 }
 
 static enum splice_guard_action splice_guard_end(
@@ -807,7 +902,7 @@ static bool observe_online_quality(struct v34_datapump *datapump)
 		return true;
 	} else if (result == V34_DATA_QUALITY_RETRAIN) {
 		modem_diag_retrain_cause(datapump->dp.modem, "quality");
-		if (start_local_recovery(datapump, true) != 0)
+		if (start_local_recovery(datapump, LOCAL_RECOVERY_DOWNSHIFT) != 0)
 			return false;
 	} else if (result != V34_DATA_QUALITY_OK) {
 		return false;
@@ -1659,14 +1754,64 @@ static int process_v34(
 			return DPSTAT_ERROR;
 		}
 	}
+	/* A resync has brought the line back; has it brought the peer back? */
+	if (datapump->resync_verdict_owed) {
+		uint32_t heard;
+		bool expired = false;
+
+		if (!modem_ec_heard(dp->modem, &heard)) {
+			resync_verdict_end(datapump);
+		} else if (heard != datapump->resync_heard) {
+			modem_diag(dp->modem, "resync-heard ms=%u",
+				(unsigned)((datapump->resync_verdict_total -
+					datapump->resync_verdict_samples +
+					datapump->resync_verdict_paused) * 1000u / MODEM_RATE));
+			resync_verdict_end(datapump);
+		} else if (!training_session_is_online(&datapump->training)) {
+			/* Another exchange runs, under deadlines of its own. */
+		} else if (datapump->splice_guard.state != SPLICE_GUARD_IDLE ||
+			   datapump->call.state.phase4.receive.data_erasure) {
+			/* We could not hear an answer just now: the time does not
+			 * count against the peer, up to as much again as it has.
+			 * T401 runs on meanwhile. */
+			datapump->resync_verdict_paused += (uint32_t)(unsigned int)count;
+			expired = datapump->resync_verdict_paused > datapump->resync_verdict_total;
+		} else if (datapump->resync_verdict_samples > (uint32_t)(unsigned int)count) {
+			datapump->resync_verdict_samples -= (uint32_t)(unsigned int)count;
+			/* One lost poll or Final must not make a peer deaf: LAPM's
+			 * own second poll is a T401 away, three seconds or more. */
+			if (!datapump->resync_repolled &&
+			    datapump->resync_verdict_samples <= datapump->resync_verdict_total / 2u)
+				datapump->resync_repolled = modem_ec_repeat_enquiry(dp->modem);
+		} else {
+			expired = true;
+		}
+		if (expired) {
+			modem_diag(dp->modem, "resync-unheard ms=%u",
+				(unsigned)((datapump->resync_verdict_total -
+					datapump->resync_verdict_samples +
+					datapump->resync_verdict_paused) * 1000u / MODEM_RATE));
+			modem_diag_retrain_cause(dp->modem, "resync-unheard");
+			if (start_local_recovery(datapump, LOCAL_RECOVERY_RETRAIN) != 0) {
+				fail_training(datapump);
+				memset(transmit, 0, (size_t)count * sizeof(*transmit));
+				return DPSTAT_ERROR;
+			}
+		}
+	}
 	/* The peer went silent after our receiver recovered from a splice: it
-	 * lost us. Retrain now, fully: a rate renegotiation is data the deaf
-	 * receiver cannot read, a full retrain opens with tones it can. */
+	 * lost us. V.34 11.6 offers the rate renegotiation for just this, "to
+	 * resynchronize the receiver without going through a complete
+	 * retrain", and a hardware modem in the field answered one a second
+	 * and a half after such a jump; the short exchange costs a second
+	 * where the whole training costs seven. If the peer does not answer
+	 * its S, misses the exchange, or completes it and still acknowledges
+	 * nothing, the whole training follows. */
 	if (training_session_is_online(&datapump->training) &&
 	    datapump->splice_guard.state == SPLICE_GUARD_IDLE &&
 	    modem_ec_take_peer_probe(dp->modem)) {
 		modem_diag_retrain_cause(dp->modem, "peer-probe");
-		if (start_local_recovery(datapump, false) != 0) {
+		if (start_local_recovery(datapump, LOCAL_RECOVERY_RESYNC) != 0) {
 			fail_training(datapump);
 			memset(transmit, 0, (size_t)count * sizeof(*transmit));
 			return DPSTAT_ERROR;
@@ -1689,7 +1834,7 @@ static int process_v34(
 		}
 		if (guard == SPLICE_GUARD_RECOVER) {
 			modem_diag_retrain_cause(dp->modem, "splice-guard");
-			if (start_local_recovery(datapump, true) != 0) {
+			if (start_local_recovery(datapump, LOCAL_RECOVERY_DOWNSHIFT) != 0) {
 				fail_training(datapump);
 				memset(transmit, 0, (size_t)count * sizeof(*transmit));
 				return DPSTAT_ERROR;
@@ -1733,6 +1878,11 @@ static int process_v34(
 			/* The peer's retrain signal, or a receive failure the call
 			 * layer detected itself: it does not say which. */
 			modem_diag_retrain_cause(dp->modem, "call");
+			/* With a resync unconfirmed, the link resumed after this
+			 * has to ask the peer at once. A whole training closes
+			 * the question as it would have without the resync. */
+			if (datapump->resync_verdict_owed)
+				modem_ec_renew_recovery(dp->modem);
 			if (training_session_start_retrain(
 				    &datapump->training,
 				    TRAINING_REMOTE_RETRAIN) !=
@@ -1753,6 +1903,24 @@ static int process_v34(
 			memset(transmit, 0, (size_t)count * sizeof(*transmit));
 			return DPSTAT_ERROR;
 		}
+		/* A whole training, however and by whomever it began, closes
+		 * the question a resync left open, as it would have without
+		 * the resync. */
+		if (datapump->resync_verdict_owed &&
+		    observation.next == V34_CALL_RETRAIN_SILENCE)
+			resync_verdict_end(datapump);
+		/* The short exchange gave way to the whole training, which
+		 * needs no asking afterwards. */
+		if (datapump->resync_running && observation.next != V34_CALL_PHASE4) {
+			datapump->resync_running = false;
+			modem_diag_resync(dp->modem, true);
+			if (datapump->call.resync_s_answer_samples == 0u)
+				modem_diag(dp->modem, "resync-failed s=none");
+			else
+				modem_diag(dp->modem, "resync-failed s_ms=%u",
+					(unsigned)(datapump->call.resync_s_answer_samples *
+						1000u / MODEM_RATE));
+		}
 		if (!training_session_is_online(&datapump->training) &&
 		    v34_call_is_online(&datapump->call)) {
 			if (!enter_link(datapump)) {
@@ -1762,6 +1930,18 @@ static int process_v34(
 				return DPSTAT_ERROR;
 			}
 			connected = true;
+			/* The peer answered the exchange. Whether it reads our
+			 * data again is for it to show. */
+			if (datapump->resync_running) {
+				datapump->resync_running = false;
+				modem_diag(dp->modem, "resync-done s_ms=%u",
+					(unsigned)(datapump->call.resync_s_answer_samples *
+						1000u / MODEM_RATE));
+				resync_verdict_arm(datapump);
+			} else if (datapump->resync_verdict_owed) {
+				/* The peer's own short exchange came between. */
+				resync_verdict_arm(datapump);
+			}
 		}
 		bool frame_received = observation.processed == V34_CALL_PHASE4 &&
 			(observation.events.phase4 &

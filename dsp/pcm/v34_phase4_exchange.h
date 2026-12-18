@@ -137,6 +137,11 @@ bool v34_phase4_exchange_has_failed(
 enum v34_phase4_exchange_result v34_phase4_exchange_downshift_receive(
 	struct v34_phase4_exchange *exchange);
 
+/* Run the same short exchange at the present rates: its S, TRN and MP let a
+ * peer whose receiver lost our signal's place find it again. */
+enum v34_phase4_exchange_result v34_phase4_exchange_resync(
+	struct v34_phase4_exchange *exchange);
+
 bool v34_phase4_exchange_needs_data_preparation(
 	const struct v34_phase4_exchange *exchange);
 

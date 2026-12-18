@@ -1353,6 +1353,11 @@ static void rx_supervisory(struct lapm_state *l, frame_t *f)
 	bool pf = FRAME_S_PF(f);
 	bool retrain_response = !command && l->retrain_poll && l->rtx_count && pf;
 
+	/* Solicited or late or unasked for, a Final answers a poll of ours
+	 * that the peer read. An acknowledgement would not do as well: it may
+	 * be for information the peer took in before it lost us. */
+	if (!command && pf)
+		++l->heard;
 	/* Finals come in poll order. One owed to a probe poll answered or
 	 * given up already comes first: counted, then dropped, since frames
 	 * sent since have overtaken its N(R), even if LAPM polls meanwhile. */
@@ -2434,6 +2439,45 @@ bool modem_ec_probe_peer(struct modem *m, uint16_t round_trip_samples)
 	modem_ec_diag_state(m, state, sizeof(state));
 	modem_diag(m, "peer-probe start window_ms=%u verdict_ms=%u %s", ms,
 		ms + ms / 2, state);
+	return true;
+}
+
+void modem_ec_renew_recovery(struct modem *m)
+{
+	if (m == NULL || !m->cfg.ec || m->ec.lapm.state != LAPM_DATA)
+		return;
+	struct lapm_state *l = &m->ec.lapm;
+	/* The enquiry of the recovery that failed is void, and its count with
+	 * it: left standing, the resumed link would wait out its T401 before
+	 * asking again, and each renewal would spend one of N400's five polls
+	 * until the link gave up on a peer that was never asked. The resumed
+	 * link's enquiry starts the count at one, under the T401 it finds. */
+	l->retrain_poll = 0;
+	l->rtx_count = 0;
+	claim_retrain_request(l);
+}
+
+bool modem_ec_repeat_enquiry(struct modem *m)
+{
+	if (m == NULL || !m->cfg.ec || m->ec.lapm.state != LAPM_DATA ||
+	    m->get_bits != modem_hdlc_get_bits)
+		return false;
+	struct lapm_state *l = &m->ec.lapm;
+	/* Free of T401 and its count: a Final nobody is waiting for is counted
+	 * as heard and dropped. Leave the control ring the slots LAPM's own
+	 * retry must not be refused, as the probe's polls do. */
+	if (xid_pending(l) || l->ctrl_list->next == l->tx_ctrl ||
+	    l->ctrl_list->next->next == l->tx_ctrl ||
+	    l->ctrl_list->next->next->next == l->tx_ctrl)
+		return false;
+	return tx_status(l, l->cmd_addr, 1) == 0;
+}
+
+bool modem_ec_heard(const struct modem *m, uint32_t *count)
+{
+	if (m == NULL || count == NULL || !m->cfg.ec || m->ec.lapm.state != LAPM_DATA)
+		return false;
+	*count = m->ec.lapm.heard;
 	return true;
 }
 

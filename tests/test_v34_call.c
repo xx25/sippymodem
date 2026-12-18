@@ -34,6 +34,9 @@ struct channel {
 	size_t cursor;
 	/* Zero retains the ordinary short-delay fixture. */
 	size_t delay_samples;
+	/* Samples a direction has lost on the way: its delay is shorter by these. */
+	size_t call_to_answer_lost;
+	size_t answer_to_call_lost;
 	bool pcma;
 };
 
@@ -474,12 +477,15 @@ static void self_echo_transmit(struct self_echo *echo, int16_t local)
 static void channel_receive(
 	const struct channel *channel, int16_t *caller, int16_t *answerer)
 {
+	size_t length = channel->delay_samples != 0u ? channel->delay_samples :
+						       LINE_DELAY_SAMPLES;
+
 	*caller = self_echo_receive(
 		&channel->echo[V34_CALLING_STATION],
-		channel->answer_to_call[channel->cursor]);
+		channel->answer_to_call[(channel->cursor + channel->answer_to_call_lost) % length]);
 	*answerer = self_echo_receive(
 		&channel->echo[V34_ANSWERING_STATION],
-		channel->call_to_answer[channel->cursor]);
+		channel->call_to_answer[(channel->cursor + channel->call_to_answer_lost) % length]);
 }
 
 static int16_t codec_round_trip(int16_t sample, bool pcma)
@@ -3142,6 +3148,219 @@ static bool test_local_downshift(void)
 	return true;
 }
 
+/* The same short exchange at unchanged rates: what puts a peer's receiver
+ * back in step with us without a full retrain. */
+static bool test_local_resync(void)
+{
+	/* The second pair of rounds runs over the longest line the fixture has:
+	 * the peer's answer must beat the resync's own short deadline there too. */
+	for (unsigned int round = 0; round < 4u; ++round) {
+		unsigned int role = round & 1u;
+		struct endpoint caller = { .verify_mapping_frames = true };
+		struct endpoint answerer = { .verify_mapping_frames = true, .transmit_bit = 1u };
+		struct endpoint *initiator = role == V34_CALLING_STATION ? &caller : &answerer;
+		struct endpoint *responder = role == V34_CALLING_STATION ? &answerer : &caller;
+		struct channel channel = {
+			.pcma = role == V34_ANSWERING_STATION,
+			.delay_samples = round >= 2u ? LINE_DELAY_CAPACITY : 0u,
+		};
+		struct v34_call_configuration call_config = configuration(V34_CALLING_STATION);
+		struct v34_call_configuration answer_config = configuration(V34_ANSWERING_STATION);
+		/* The responder takes less from the initiator than the initiator
+		 * could send: the link trains below what the initiator's own MP
+		 * allows, and its resync must not offer more than the link has. */
+		struct v34_mp_parameters *limited = v34_mp_record_common_parameters_mutable(
+			role == V34_CALLING_STATION ? &answer_config.phase4.transmit_mp :
+						      &call_config.phase4.transmit_mp);
+		const uint8_t full = role == V34_CALLING_STATION ?
+			limited->maximum_call_to_answer_rate_2400_bps_units :
+			limited->maximum_answer_to_call_rate_2400_bps_units;
+
+		CHECK(full > 2u, "resync fixture has no rate to give up");
+		if (role == V34_CALLING_STATION)
+			limited->maximum_call_to_answer_rate_2400_bps_units = (uint8_t)(full - 1u);
+		else
+			limited->maximum_answer_to_call_rate_2400_bps_units = (uint8_t)(full - 1u);
+		CHECK(v34_call_init(&caller.call, &call_config) == V34_CALL_OK &&
+		      v34_call_init(&answerer.call, &answer_config) == V34_CALL_OK &&
+		      run_initialized_pair(&caller, &answerer, &channel),
+		      "resync fixture did not connect for role %u", role);
+		const struct v34_data_mode before[2] = {
+			initiator->call.state.phase4.data_startup.mode,
+			responder->call.state.phase4.data_startup.mode,
+		};
+		/* A supervisor may have the timing loop frozen when we start. */
+		if (round >= 2u)
+			CHECK(v34_phase34_receiver_set_data_timing_frozen(
+				      &initiator->call.state.phase4.receive, true) ==
+				      V34_PHASE34_RECEIVER_OK &&
+			      initiator->call.state.phase4.receive.line.timing.timing.mode ==
+				      V34_TIMING_CONTROL_LOCKED,
+			      "resync fixture could not freeze the timing loop");
+		CHECK(v34_call_resync(&initiator->call) == V34_CALL_OK &&
+		      !v34_call_is_online(&initiator->call) &&
+		      initiator->call.state.phase4.rate_renegotiation &&
+		      initiator->call.state.phase4.locally_initiated,
+		      "local resync was rejected for role %u", role);
+		CHECK(v34_call_resync(&initiator->call) == V34_CALL_INVALID_STATE,
+		      "a second resync started inside the first");
+		const struct v34_mp_parameters *offer =
+			v34_mp_record_common_parameters(&initiator->call.state.phase4.transmit_mp);
+		const uint8_t offered = role == V34_CALLING_STATION ?
+			offer->maximum_call_to_answer_rate_2400_bps_units :
+			offer->maximum_answer_to_call_rate_2400_bps_units;
+
+		CHECK(before[0].transmit.primary_data_rate_2400_bps_units < full &&
+		      offered == before[0].transmit.primary_data_rate_2400_bps_units,
+		      "resync offered rate %u toward the peer on a link at %u of %u",
+		      (unsigned)offered,
+		      (unsigned)before[0].transmit.primary_data_rate_2400_bps_units,
+		      (unsigned)full);
+
+		bool resumed = false;
+		unsigned int took = 0;
+		for (unsigned int sample = 0; sample < 24000u; ++sample) {
+			struct v34_call_observation c, a;
+
+			CHECK(channel_sample_pair(&channel, &caller, &answerer, &c, &a),
+			      "resync failed for role %u at sample %u", role, sample);
+			CHECK(c.next == V34_CALL_PHASE4 && a.next == V34_CALL_PHASE4,
+			      "resync started a full retrain for role %u at sample %u",
+			      role, sample);
+			if (v34_call_is_online(&caller.call) && v34_call_is_online(&answerer.call)) {
+				resumed = true;
+				took = sample;
+				break;
+			}
+		}
+		CHECK(resumed, "both directions did not complete the resync for role %u", role);
+		/* It has to stay far below the seven seconds of a full retrain. */
+		CHECK(took < 16000u, "resync took %u samples", took);
+		const struct v34_data_mode *local = &initiator->call.state.phase4.data_startup.mode;
+		const struct v34_data_mode *peer = &responder->call.state.phase4.data_startup.mode;
+		CHECK(local->receive.primary_data_rate_2400_bps_units ==
+			      before[0].receive.primary_data_rate_2400_bps_units &&
+		      local->transmit.primary_data_rate_2400_bps_units ==
+			      before[0].transmit.primary_data_rate_2400_bps_units &&
+		      peer->receive.primary_data_rate_2400_bps_units ==
+			      before[1].receive.primary_data_rate_2400_bps_units &&
+		      peer->transmit.primary_data_rate_2400_bps_units ==
+			      before[1].transmit.primary_data_rate_2400_bps_units,
+		      "resync changed a rate for role %u", role);
+		caller.mapping_frames_received = 0;
+		answerer.mapping_frames_received = 0;
+		CHECK(run_pair_until_frames(&caller, &answerer, &channel, 8u),
+		      "bidirectional data did not resume after a resync");
+		CHECK(initiator->call.resync_s_remaining_samples == 0u,
+		      "the answered resync left its deadline running");
+		fprintf(stderr, "resync role %u over %u ms round trip: %u ms\n", role,
+			initiator->call.round_trip_delay_samples / 8u, took / 8u);
+	}
+	return true;
+}
+
+/* Circuit multiplication equipment may sit on our S for thirty seconds: a
+ * resync has no quick verdict there and is refused. */
+static bool test_resync_refused_through_cme(void)
+{
+	struct endpoint caller = { .verify_mapping_frames = true };
+	struct endpoint answerer = { .verify_mapping_frames = true, .transmit_bit = 1u };
+	struct channel channel = { 0 };
+	struct v34_call_configuration call_config = configuration(V34_CALLING_STATION);
+	struct v34_call_configuration answer_config = configuration(V34_ANSWERING_STATION);
+
+	answer_config.local_info0.cme_modem = true;
+	CHECK(v34_call_init(&caller.call, &call_config) == V34_CALL_OK &&
+	      v34_call_init(&answerer.call, &answer_config) == V34_CALL_OK &&
+	      run_initialized_pair(&caller, &answerer, &channel),
+	      "CME fixture did not connect");
+	CHECK(v34_call_resync(&caller.call) == V34_CALL_INVALID_STATE &&
+	      v34_call_resync(&answerer.call) == V34_CALL_INVALID_STATE &&
+	      v34_call_is_online(&caller.call) && v34_call_is_online(&answerer.call) &&
+	      caller.call.resync_s_remaining_samples == 0u,
+	      "a resync started through circuit multiplication equipment");
+	return true;
+}
+
+/* The network drops a piece of what one side sends. The other side's bare
+ * receiver, with nobody to repair its timeline, stops reading, and being ours
+ * it does not read the S of a resync either: the whole training has to
+ * follow, at the resync's short deadline and not the exchange's long one. */
+static bool test_resync_after_outgoing_cut(void)
+{
+	for (unsigned int role = 0; role < 2u; ++role) {
+		struct endpoint caller = { .verify_mapping_frames = true };
+		struct endpoint answerer = { .verify_mapping_frames = true, .transmit_bit = 1u };
+		struct endpoint *initiator = role == V34_CALLING_STATION ? &caller : &answerer;
+		struct endpoint *responder = role == V34_CALLING_STATION ? &answerer : &caller;
+		struct channel channel = { .delay_samples = 400u };
+		struct v34_call_configuration call_config = configuration(V34_CALLING_STATION);
+		struct v34_call_configuration answer_config = configuration(V34_ANSWERING_STATION);
+
+		CHECK(v34_call_init(&caller.call, &call_config) == V34_CALL_OK &&
+		      v34_call_init(&answerer.call, &answer_config) == V34_CALL_OK &&
+		      run_initialized_pair(&caller, &answerer, &channel),
+		      "cut fixture did not connect for role %u", role);
+		responder->allow_receive_errors = true;
+		caller.mapping_frames_received = 0;
+		answerer.mapping_frames_received = 0;
+		CHECK(run_pair_until_frames(&caller, &answerer, &channel, 16u) &&
+		      responder->receive_errors == 0u,
+		      "cut fixture was not clean before the cut for role %u", role);
+		/* Not a whole number of symbols, as 10 ms is not at 3429 baud. */
+		if (role == V34_CALLING_STATION)
+			channel.call_to_answer_lost = 81u;
+		else
+			channel.answer_to_call_lost = 81u;
+		for (unsigned int sample = 0; sample < 4000u; ++sample) {
+			struct v34_call_observation c, a;
+
+			CHECK(channel_sample_pair(&channel, &caller, &answerer, &c, &a) &&
+			      c.next == V34_CALL_PHASE4 && a.next == V34_CALL_PHASE4,
+			      "cut left data mode for role %u at sample %u", role, sample);
+		}
+		uint32_t deaf = responder->receive_errors;
+
+		CHECK(deaf > 100u, "the cut did not stop the peer reading: %u errors", deaf);
+		CHECK(v34_call_resync(&initiator->call) == V34_CALL_OK,
+		      "resync after the cut was rejected for role %u", role);
+		uint32_t deadline = initiator->call.resync_s_remaining_samples;
+		uint32_t retrain_at = 0;
+		bool resumed = false;
+
+		CHECK(deadline == 8000u + initiator->call.round_trip_delay_samples,
+		      "resync armed the wrong deadline: %u", deadline);
+		for (uint32_t sample = 1; sample <= 120000u; ++sample) {
+			struct v34_call_observation c, a;
+
+			CHECK(channel_sample_pair(&channel, &caller, &answerer, &c, &a),
+			      "resync after the cut failed for role %u at sample %u", role, sample);
+			if (retrain_at == 0u && initiator->call.stage != V34_CALL_PHASE4)
+				retrain_at = sample;
+			if (retrain_at != 0u && v34_call_is_online(&caller.call) &&
+			    v34_call_is_online(&answerer.call)) {
+				resumed = true;
+				fprintf(stderr, "cut, role %u: whole training from %u ms, online at %u ms\n",
+					role, retrain_at / 8u, sample / 8u);
+				break;
+			}
+		}
+		CHECK(retrain_at == deadline,
+		      "the unanswered resync gave up at %u, not %u", retrain_at, deadline);
+		CHECK(resumed, "the whole training after the resync did not complete for role %u", role);
+		uint32_t after = responder->receive_errors;
+
+		caller.mapping_frames_received = 0;
+		answerer.mapping_frames_received = 0;
+		CHECK(run_pair_until_frames(&caller, &answerer, &channel, 64u),
+		      "data did not resume after the resync for role %u", role);
+		CHECK(responder->receive_errors == after,
+		      "the peer still misreads after the training: %u new errors",
+		      responder->receive_errors - after);
+	}
+	return true;
+}
+
 static bool test_rate_renegotiation_timeout(void)
 {
 	for (unsigned int variant = 0; variant < 4u; ++variant) {
@@ -3225,6 +3444,9 @@ int main(void)
 		{ "bounded initial E exchange", test_initial_e_timeout },
 		{ "bounded online rate renegotiation", test_rate_renegotiation_timeout },
 		{ "local receive rate downshift", test_local_downshift },
+		{ "local resync at unchanged rates", test_local_resync },
+		{ "resync after a cut in what we send", test_resync_after_outgoing_cut },
+		{ "no resync through circuit multiplication", test_resync_refused_through_cme },
 		{ "reciprocal zero-rate cleardown", test_cleardown },
 		{ "cleardown waits for peer MP-prime", test_cleardown_waits_for_prime },
 		{ "completed Phase 2 handoff", test_phase2_handoff },

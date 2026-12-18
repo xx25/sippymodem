@@ -903,6 +903,31 @@ static enum v34_phase4_exchange_result begin_rate_renegotiation(
 	return V34_PHASE4_EXCHANGE_OK;
 }
 
+/* Offer the peer our present transmit rate and the given receive rate, each
+ * as the most its direction may carry, in a short exchange we start. */
+static enum v34_phase4_exchange_result renegotiate_receive_rate(
+	struct v34_phase4_exchange *exchange, uint8_t receive_rate_2400_bps_units)
+{
+	const struct v34_data_mode *mode = &exchange->data_startup.mode;
+	struct v34_mp_record offer = exchange->transmit_mp;
+	struct v34_mp_parameters *parameters = v34_mp_record_common_parameters_mutable(&offer);
+
+	if (local_role(exchange) == V34_CALLING_STATION) {
+		parameters->maximum_answer_to_call_rate_2400_bps_units =
+			receive_rate_2400_bps_units;
+		parameters->maximum_call_to_answer_rate_2400_bps_units =
+			mode->transmit.primary_data_rate_2400_bps_units;
+	} else {
+		parameters->maximum_call_to_answer_rate_2400_bps_units =
+			receive_rate_2400_bps_units;
+		parameters->maximum_answer_to_call_rate_2400_bps_units =
+			mode->transmit.primary_data_rate_2400_bps_units;
+	}
+	/* Start sending S now. The trained data receiver will detect the
+	 * peer's S/S-bar and switch to MP reception at that boundary. */
+	return begin_rate_renegotiation(exchange, &offer, true);
+}
+
 enum v34_phase4_exchange_result v34_phase4_exchange_downshift_receive(
 	struct v34_phase4_exchange *exchange)
 {
@@ -912,26 +937,24 @@ enum v34_phase4_exchange_result v34_phase4_exchange_downshift_receive(
 	const struct v34_data_mode *mode = &exchange->data_startup.mode;
 	const struct v34_mp_parameters *peer =
 		v34_mp_record_common_parameters(&exchange->peer_mp);
-	struct v34_mp_record offer = exchange->transmit_mp;
-	struct v34_mp_parameters *parameters = v34_mp_record_common_parameters_mutable(&offer);
+	const struct v34_mp_parameters *parameters =
+		v34_mp_record_common_parameters(&exchange->transmit_mp);
 	uint8_t lower = v34_mp_highest_enabled_rate(
 		parameters->data_rate_capability_mask & peer->data_rate_capability_mask,
 		mode->receive.primary_data_rate_2400_bps_units - 1u);
 
 	if (lower == 0u)
 		return V34_PHASE4_EXCHANGE_NO_COMMON_RATE;
-	if (local_role(exchange) == V34_CALLING_STATION) {
-		parameters->maximum_answer_to_call_rate_2400_bps_units = lower;
-		parameters->maximum_call_to_answer_rate_2400_bps_units =
-			mode->transmit.primary_data_rate_2400_bps_units;
-	} else {
-		parameters->maximum_call_to_answer_rate_2400_bps_units = lower;
-		parameters->maximum_answer_to_call_rate_2400_bps_units =
-			mode->transmit.primary_data_rate_2400_bps_units;
-	}
-	/* Start sending S now. The trained data receiver will detect the
-	 * peer's S/S-bar and switch to MP reception at that boundary. */
-	return begin_rate_renegotiation(exchange, &offer, true);
+	return renegotiate_receive_rate(exchange, lower);
+}
+
+enum v34_phase4_exchange_result v34_phase4_exchange_resync(
+	struct v34_phase4_exchange *exchange)
+{
+	if (!v34_phase4_exchange_is_online(exchange) || exchange->receive.data_erasure)
+		return V34_PHASE4_EXCHANGE_INVALID_STATE;
+	return renegotiate_receive_rate(exchange,
+		exchange->data_startup.mode.receive.primary_data_rate_2400_bps_units);
 }
 
 static enum v34_phase4_exchange_result drive_receiver(

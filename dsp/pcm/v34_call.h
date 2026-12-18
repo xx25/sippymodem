@@ -91,6 +91,11 @@ struct v34_call {
 	uint32_t peer_j_remaining_samples;
 	uint32_t peer_s_remaining_samples;
 	uint32_t phase4_e_remaining_samples;
+	/* What a resync still allows the peer for its answering S. */
+	uint32_t resync_s_remaining_samples;
+	/* Diagnostics only: how long the last resync's peer took to answer
+	 * with its S, zero while it has not. */
+	uint32_t resync_s_answer_samples;
 	uint32_t echo_quiet_samples;
 	uint16_t round_trip_delay_samples;
 	int16_t phase2_nominal_amplitude;
@@ -132,6 +137,13 @@ bool v34_call_get_receive_rate_selection(
 
 /* Return NO_COMMON_RATE if the current receive rate cannot be lowered. */
 enum v34_call_result v34_call_downshift_receive(struct v34_call *call);
+
+/* Renegotiate the present rates, for a peer that stopped reading us while
+ * the line itself is sound. Fails over to a full retrain as a downshift does,
+ * and sooner when the peer does not answer our S at all: a second and one
+ * round trip, where the exchange's own deadline would wait three. Refused
+ * with INVALID_STATE on a call through circuit multiplication equipment. */
+enum v34_call_result v34_call_resync(struct v34_call *call);
 
 /* Transfer the online line owners to the reciprocal MP-prime cleardown.
  * The outer modem lifecycle supplies the bounded peer-response deadline. */

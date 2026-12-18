@@ -5791,6 +5791,12 @@ enum v34_splice_kind {
 	/* Our echo moves, and again 0.4 s later, when the splice guard's restore
 	 * point is already spoilt: seen on 2026-12-17. */
 	V34_SPLICE_ECHO_TWICE,
+	/* As DEAFEN, and after the far end has answered our resync it still
+	 * reads nothing of ours, until a whole training begins. */
+	V34_SPLICE_DEAF_STILL,
+	/* As DEAF_STILL, and half a second into that the far end starts the
+	 * whole training itself. */
+	V34_SPLICE_DEAF_FAR_RETRAIN,
 };
 
 enum { V34_SPLICE_RING = 8192 };
@@ -5811,6 +5817,8 @@ struct v34_splice_channel {
 	/* Steady noise on what we receive: peak amplitude, uniform. */
 	int32_t floor;
 	uint32_t floor_state;
+	/* The far end receives noise of our level in place of our signal. */
+	bool far_drowned;
 };
 
 static int16_t splice_ring(const int16_t *ring, uint64_t clock, int delay)
@@ -5851,6 +5859,10 @@ static bool splice_deliver(struct v34_splice_channel *ch,
 		ch->ours[n % V34_SPLICE_RING] = decode_codeword(law, answerer->transmit_codewords[i]);
 		ch->theirs[n % V34_SPLICE_RING] = decode_codeword(law, caller->transmit_codewords[i]);
 		int16_t far_rx = splice_ring(ch->ours, n, ch->forward + ch->far_extra);
+		if (ch->far_drowned) {
+			ch->noise = ch->noise * 1664525u + 1013904223u;
+			far_rx = (int16_t)((int32_t)(ch->noise >> 18) - 8192);
+		}
 		ch->echo_source[n % V34_SPLICE_RING] =
 			splice_ring(ch->ours, n, ch->forward + ch->echo_extra);
 		int32_t ours_rx = (int32_t)lrint(splice_far_sample(ch, n)) * ch->far_gain_q15 / 32768 +
@@ -5899,6 +5911,7 @@ struct v34_splice_result {
 	/* The longest stall after the step: data to us, data to the far end. */
 	unsigned outage_ms, outage_far_ms;
 	unsigned retrains_us, retrains_far, splices, splice_fails, probe_silent;
+	unsigned resyncs, resync_fails;
 	unsigned rx_cuts_us, rx_cuts_far;
 	int rx_cut_shift;
 	bool stepped;
@@ -5928,7 +5941,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	struct integration_endpoint *caller_endpoint,
 	struct integration_endpoint *answerer_endpoint)
 {
-	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train", "deafen", "far-only", "echo-twice" };
+	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train", "deafen", "far-only", "echo-twice", "deaf-still", "deaf-far-retrain" };
 	const enum media_codec codec = MEDIA_CODEC_PCMA;
 #define caller (*caller_endpoint)
 #define answerer (*answerer_endpoint)
@@ -5962,7 +5975,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	      modem_report_incoming_call(answerer.modem) == 0,
 	      "splice call did not start");
 	enum { FPS = MODEM_RATE / SIP_FRAME_SAMPLES };
-	unsigned connected = 0, step_frame = 0, total = 0;
+	unsigned connected = 0, step_frame = 0, total = 0, drowned_frame = 0;
 	unsigned long got_us[64] = { 0 }, got_far[64] = { 0 };
 	/* The longest stall after the step, per direction (to us, to far). */
 	unsigned zero_run[2] = { 0 }, longest_zero[2] = { 0 };
@@ -6045,6 +6058,21 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 		}
 		if (kind == V34_SPLICE_ECHO_TWICE && frame == step_frame + FPS * 2u / 5u)
 			ch.echo_extra += step;
+		if ((kind == V34_SPLICE_DEAF_STILL || kind == V34_SPLICE_DEAF_FAR_RETRAIN) &&
+		    stepped) {
+			const struct modem_diag *diag = &answerer.modem->diag;
+			/* From the resync's end to the next training's start. */
+			bool drowned = diag->resyncs != 0 && diag->retrains == 1 &&
+				!diag->training && diag->resync_fails == 0;
+
+			if (drowned && !ch.far_drowned)
+				drowned_frame = frame;
+			ch.far_drowned = drowned;
+			if (kind == V34_SPLICE_DEAF_FAR_RETRAIN && drowned &&
+			    frame == drowned_frame + FPS / 2u)
+				CHECK(caller.modem->dp->op->retrain(caller.modem->dp) == 0,
+				      "the far datapump refused a retrain");
+		}
 		if (frame == step_frame) {
 			stepped = true;
 			fprintf(stderr, "[ SPLICE ] step at +%u s\n", (frame - connected) / FPS);
@@ -6053,7 +6081,9 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 			case V34_SPLICE_ECHO_TWICE: ch.echo_extra += step; break;
 			case V34_SPLICE_FAR_ONLY: ch.reverse += step; ch.hybrid -= step; break;
 			case V34_SPLICE_FORWARD: ch.forward += step; break;
-			case V34_SPLICE_DEAFEN: ch.forward += step; ch.far_extra = 10; break;
+			case V34_SPLICE_DEAFEN:
+			case V34_SPLICE_DEAF_STILL:
+			case V34_SPLICE_DEAF_FAR_RETRAIN: ch.forward += step; ch.far_extra = 10; break;
 			case V34_SPLICE_REVERSE: ch.reverse += step; break;
 			case V34_SPLICE_BURST:
 			case V34_SPLICE_TRAIN: ch.burst_samples = 160; break;
@@ -6091,6 +6121,8 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 		.splices = answerer.modem->diag.splices,
 		.splice_fails = answerer.modem->diag.splice_fails,
 		.probe_silent = answerer.modem->diag.probe_silent,
+		.resyncs = answerer.modem->diag.resyncs,
+		.resync_fails = answerer.modem->diag.resync_fails,
 		.rx_cuts_us = answerer.modem->diag.rx_cuts,
 		.rx_cuts_far = caller.modem->diag.rx_cuts,
 		.rx_cut_shift = answerer.modem->diag.rx_cut_shift,
@@ -6154,7 +6186,7 @@ static bool run_v34_splice_study(void)
 		}
 	}
 	unsigned ran = 0;
-	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_ECHO_TWICE; ++kind) {
+	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_DEAF_FAR_RETRAIN; ++kind) {
 		if (kinds[0] != '\0' && !strchr(kinds, kind < 10 ? '0' + kind : 'a' + kind - 10))
 			continue;
 		ran++;
@@ -6275,23 +6307,63 @@ static bool run_v34_splice_suite(void)
 	fprintf(stderr, "[       OK ] V.34 data mode puts its receive timeline back after a cut\n");
 	/* A splice toward the far end moves our echo and deafens the far
 	 * receiver: ours recovers, the far one does not. The unanswered poll
-	 * retrains at once; waiting for the far supervisor's own retrain took
-	 * 12.2 s here. */
+	 * starts a resync at once, which the far end answers: 3.3 s without
+	 * data here, where the whole training took over nine and waiting for
+	 * the far supervisor's own retrain 12.2 s. */
 	struct v34_splice_result result;
 	if (!run_v34_splice_case(V34_SPLICE_DEAFEN, 160, "AT+MS=34,0,2400,33600\r",
 			-16.5, 12u, &result))
 		return false;
 	CHECK(result.online && result.retrains_us == 1 && result.retrains_far == 1 &&
 	      result.splices == 1 && result.splice_fails == 0 && result.probe_silent == 1 &&
-	      result.outage_ms <= 10000u && result.outage_far_ms <= 10000u &&
+	      result.resyncs == 1 && result.resync_fails == 0 &&
+	      result.outage_ms <= 5000u && result.outage_far_ms <= 5000u &&
 	      result.corrupt_us == 0 && result.corrupt_far == 0 &&
 	      result.locked_us && result.locked_far &&
 	      result.arrived_us > 0 && result.arrived_far > 0,
-	      "forward splice: online=%d retrains %u/%u splices=%u fails=%u silent=%u outage %u/%u ms "
-	      "corrupt %lu/%lu",
+	      "forward splice: online=%d retrains %u/%u splices=%u fails=%u silent=%u resyncs=%u/%u "
+	      "outage %u/%u ms corrupt %lu/%lu",
 	      result.online, result.retrains_us, result.retrains_far, result.splices,
-	      result.splice_fails, result.probe_silent, result.outage_ms, result.outage_far_ms,
-	      result.corrupt_us, result.corrupt_far);
+	      result.splice_fails, result.probe_silent, result.resyncs, result.resync_fails,
+	      result.outage_ms, result.outage_far_ms, result.corrupt_us, result.corrupt_far);
+	/* The far end answers the resync and still reads nothing of ours. Left
+	 * to LAPM that ends the call after five unanswered polls; the resync's
+	 * own verdict hands the line to the whole training first, and the link
+	 * resumed after it polls at once. */
+	if (!run_v34_splice_case(V34_SPLICE_DEAF_STILL, 160, "AT+MS=34,0,2400,33600\r",
+			-16.5, 22u, &result))
+		return false;
+	CHECK(result.online && result.retrains_us == 2 && result.retrains_far == 2 &&
+	      result.splices == 1 && result.splice_fails == 0 && result.probe_silent == 1 &&
+	      result.resyncs == 1 && result.resync_fails == 1 &&
+	      result.outage_ms <= 14000u && result.outage_far_ms <= 14000u &&
+	      result.corrupt_us == 0 && result.corrupt_far == 0 &&
+	      result.locked_us && result.locked_far &&
+	      result.arrived_us > 0 && result.arrived_far > 0,
+	      "still deaf after the resync: online=%d retrains %u/%u splices=%u fails=%u silent=%u "
+	      "resyncs=%u/%u outage %u/%u ms corrupt %lu/%lu",
+	      result.online, result.retrains_us, result.retrains_far, result.splices,
+	      result.splice_fails, result.probe_silent, result.resyncs, result.resync_fails,
+	      result.outage_ms, result.outage_far_ms, result.corrupt_us, result.corrupt_far);
+	/* The far end starts the whole training itself before the resync's
+	 * verdict is in. That closes the question; the link resumed after it
+	 * has to poll at once all the same, or both ends wait out a T401 in
+	 * silence and the far one then asks for yet another training. */
+	if (!run_v34_splice_case(V34_SPLICE_DEAF_FAR_RETRAIN, 160, "AT+MS=34,0,2400,33600\r",
+			-16.5, 22u, &result))
+		return false;
+	CHECK(result.online && result.retrains_us == 2 && result.retrains_far == 2 &&
+	      result.splices == 1 && result.splice_fails == 0 && result.probe_silent == 1 &&
+	      result.resyncs == 1 && result.resync_fails == 0 &&
+	      result.outage_ms <= 12000u && result.outage_far_ms <= 12000u &&
+	      result.corrupt_us == 0 && result.corrupt_far == 0 &&
+	      result.locked_us && result.locked_far &&
+	      result.arrived_us > 0 && result.arrived_far > 0,
+	      "far retrain inside the resync's verdict: online=%d retrains %u/%u splices=%u "
+	      "fails=%u silent=%u resyncs=%u/%u outage %u/%u ms corrupt %lu/%lu",
+	      result.online, result.retrains_us, result.retrains_far, result.splices,
+	      result.splice_fails, result.probe_silent, result.resyncs, result.resync_fails,
+	      result.outage_ms, result.outage_far_ms, result.corrupt_us, result.corrupt_far);
 	fprintf(stderr, "[       OK ] V.34 data mode re-finds an echo moved by a playout splice\n");
 	return true;
 }

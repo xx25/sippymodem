@@ -99,6 +99,24 @@ bool modem_ec_cancel_peer_probe(struct modem *modem)
 	return false;
 }
 
+bool modem_ec_heard(const struct modem *modem, uint32_t *count)
+{
+	(void)modem;
+	(void)count;
+	return false;
+}
+
+void modem_ec_renew_recovery(struct modem *modem)
+{
+	(void)modem;
+}
+
+bool modem_ec_repeat_enquiry(struct modem *modem)
+{
+	(void)modem;
+	return false;
+}
+
 bool modem_ec_cancel_retrain_request(struct modem *modem, uint64_t grant)
 {
 	(void)modem;

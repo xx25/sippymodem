@@ -14,6 +14,9 @@
  * needs 16T of peer TRN to reject local echo (6.67 ms at 2400 baud). */
 static const uint32_t PEER_S_CONFIRM_SAMPLES = 8u * 8u;
 static const uint32_t PEER_S_WAIT_SAMPLES = (600u + 100u + 8u) * 8u;
+/* A peer that reads our S answers with its own within a round trip and some
+ * tens of milliseconds: seen in the field, a whole exchange takes 1.3 s. */
+static const uint32_t RESYNC_S_WAIT_SAMPLES = 1000u * 8u;
 
 static enum v34_call_result phase3_result(
 	enum v34_phase3_exchange_result result);
@@ -292,6 +295,10 @@ bool v34_call_is_valid(const struct v34_call *call)
 		(call->stage == V34_CALL_PHASE3 ||
 		 (call->local_role == V34_CALLING_STATION &&
 		  call->stage == V34_CALL_PHASE4))) &&
+	       call->resync_s_remaining_samples <=
+		       RESYNC_S_WAIT_SAMPLES + call->round_trip_delay_samples &&
+	       (call->resync_s_remaining_samples == 0u ||
+		call->stage == V34_CALL_PHASE4) &&
 	       call->phase4_e_remaining_samples <= 30u * 8000u &&
 	       (call->phase4_e_remaining_samples == 0u ||
 		(call->stage == V34_CALL_PHASE4 &&
@@ -424,6 +431,7 @@ static enum v34_call_result begin_retrain(
 	next.peer_j_remaining_samples = 0u;
 	next.peer_s_remaining_samples = 0u;
 	next.phase4_e_remaining_samples = 0u;
+	next.resync_s_remaining_samples = 0u;
 	next.stage = V34_CALL_RETRAIN_SILENCE;
 	if (!v34_call_is_valid(&next))
 		return V34_CALL_NUMERIC_FAILURE;
@@ -459,6 +467,7 @@ enum v34_call_result v34_call_start_cleardown(struct v34_call *call)
 		    V34_CLEARDOWN_OK)
 		return V34_CALL_NUMERIC_FAILURE;
 	call->state = (union v34_call_state){ .cleardown = cleardown };
+	call->resync_s_remaining_samples = 0u;
 	call->stage = V34_CALL_CLEARDOWN;
 	return V34_CALL_OK;
 }
@@ -591,6 +600,47 @@ enum v34_call_result v34_call_downshift_receive(struct v34_call *call)
 	if (!v34_call_is_online(call))
 		return V34_CALL_INVALID_STATE;
 	return phase4_result(v34_phase4_exchange_downshift_receive(&call->state.phase4));
+}
+
+enum v34_call_result v34_call_resync(struct v34_call *call)
+{
+	if (!v34_call_is_valid(call))
+		return V34_CALL_INVALID_ARGUMENT;
+	if (!v34_call_is_online(call))
+		return V34_CALL_INVALID_STATE;
+	/* Circuit multiplication equipment may hold our S back for the thirty
+	 * seconds the exchange allows it: no quick verdict there, so no resync. */
+	if (call->local_info0.cme_modem || call->peer_info0.cme_modem)
+		return V34_CALL_INVALID_STATE;
+	enum v34_call_result result =
+		phase4_result(v34_phase4_exchange_resync(&call->state.phase4));
+
+	if (result == V34_CALL_OK) {
+		call->resync_s_remaining_samples =
+			RESYNC_S_WAIT_SAMPLES + call->round_trip_delay_samples;
+		call->resync_s_answer_samples = 0u;
+	}
+	return result;
+}
+
+/* A resync is for a peer that may not be reading us at all. While our data
+ * receiver still runs, the peer's S has not come; once it has, the exchange's
+ * own deadlines take over. */
+static bool resync_s_has_timed_out(struct v34_call *call)
+{
+	const struct v34_phase4_exchange *exchange = &call->state.phase4;
+
+	if (call->resync_s_remaining_samples == 0u)
+		return false;
+	if (call->stage != V34_CALL_PHASE4 || !exchange->rate_renegotiation ||
+	    !exchange->locally_initiated || exchange->receive_data_active ||
+	    exchange->receive.stage != V34_PHASE34_RECEIVER_DATA) {
+		call->resync_s_answer_samples = RESYNC_S_WAIT_SAMPLES +
+			call->round_trip_delay_samples - call->resync_s_remaining_samples;
+		call->resync_s_remaining_samples = 0u;
+		return false;
+	}
+	return --call->resync_s_remaining_samples == 0u;
 }
 
 static enum v34_call_result enter_phase3(struct v34_call *call)
@@ -1147,6 +1197,8 @@ enum v34_call_result v34_call_sample(
 	if (result == V34_CALL_OK && peer_j_has_timed_out(call, &emitted))
 		retrain_requested = true;
 	if (result == V34_CALL_OK && peer_s_has_timed_out(call, &emitted))
+		retrain_requested = true;
+	if (result == V34_CALL_OK && resync_s_has_timed_out(call))
 		retrain_requested = true;
 	if (result != V34_CALL_OK || call->stage != V34_CALL_PHASE4)
 		v34_echo_timing_reset(&call->echo_timing);

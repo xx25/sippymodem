@@ -307,6 +307,9 @@ struct lapm_state {
         unsigned long peer_probe_sample, probe_hold_since, probe_poll_sample;
         uint32_t peer_probe_samples;
         uint32_t finals, peer_probe_finals;
+        /* Signs that the peer reads what we send now: every supervisory
+         * Final, whoever's poll it answers. See modem_ec_heard. */
+        uint32_t heard;
         /* When a peer I frame last ended our enquiry: its Final may follow. */
         unsigned long enquiry_retired_sample;
         u8  cmd_addr;
@@ -359,6 +362,9 @@ struct modem_diag {
 	/* Splice guards this call, and those that handed the link to a retrain;
 	 * peer probes after them, and those the peer left unanswered. */
 	unsigned splices, splice_fails, probes, probe_silent;
+	/* Short exchanges started for a peer that lost us, and those that had
+	 * to give way to the whole training. */
+	unsigned resyncs, resync_fails;
 	/* Receive timelines put back after a cut in what we receive. */
 	unsigned rx_cuts;
 	/* The last of them in samples, positive for repeated audio. */
@@ -672,6 +678,18 @@ static inline void modem_diag_splice(struct modem *m, bool retrained)
 		m->diag.splice_fails++;
 }
 
+/* Count a resync as it starts, and separately when the whole training has
+ * to follow it. */
+static inline void modem_diag_resync(struct modem *m, bool failed)
+{
+	if (m == NULL)
+		return;
+	if (failed)
+		m->diag.resync_fails++;
+	else
+		m->diag.resyncs++;
+}
+
 /* Milliseconds since the last received frame, or -1 before the first. */
 static inline long modem_diag_rx_age_ms(const struct modem *m)
 {
@@ -807,6 +825,20 @@ extern bool modem_ec_take_peer_probe(struct modem *m);
  * True when one was running. Its polls hold information until answered or
  * until a window passes, as before. */
 extern bool modem_ec_cancel_peer_probe(struct modem *m);
+/* A count that moves only when the peer shows it has read a poll of ours:
+ * on each supervisory Final. One that stands still across a poll and its
+ * retry is a peer that does not hear us. False when LAPM is not in data
+ * transfer. */
+extern bool modem_ec_heard(const struct modem *m, uint32_t *count);
+/* A physical recovery left the peer still deaf and another follows at once:
+ * claim LAPM's recovery allowance again, as an unanswered probe does, so
+ * that the link resumed after it polls the peer straight away and LAPM asks
+ * for no retrain of its own meanwhile. */
+extern void modem_ec_renew_recovery(struct modem *m);
+/* Ask the peer once more whether it reads us, outside T401 and its count,
+ * for a caller that cannot wait a T401 for LAPM's own retry. False when LAPM
+ * is not in data transfer or the poll cannot be queued just now. */
+extern bool modem_ec_repeat_enquiry(struct modem *m);
 extern void modem_ec_update_timer_rate(struct modem *m, uint64_t previous_rate);
 extern enum modem_ec_compression
 modem_ec_active_compression(const struct modem *m);
