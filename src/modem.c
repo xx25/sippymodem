@@ -573,6 +573,7 @@ static void diag_call_end(struct modem *m, bool local, const char *reason)
 		diag_retrain_finish(m, IS_STATE_ONLINE(m->state) || m->state == STATE_EC_ESTAB);
 	if (diag_link_active(m))
 		diag_link_line(m, "link-end");
+	modem_detector_report_unfinished(m);
 	const struct modem_link_counters *t = &d->total;
 	modem_diag(m, "end local=%d retrains=%u rx=%u fcs=%u abt=%u itx=%u retx=%u irx=%u rejr=%u rejt=%u "
 		"t401=%u t403=%u gap=%u erased_ms=%lu splices=%u splice_fails=%u probes=%u probe_silent=%u%s%.0u reason=%s",

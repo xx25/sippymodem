@@ -356,6 +356,19 @@ void modem_async_start(struct modem *m)
 #define ADP1_V42 0xc2
 
 #define DETECTOR_MATCH_CHARACTERS (2 * V42_ORIGINATOR_MATCH_PATTERNS)
+_Static_assert(V42_PROTOCOL_FLAGS >= 2 && V42_PROTOCOL_FLAGS <= 7 &&
+		       V42_PROTOCOL_FLAGS_SLOW >= 2 &&
+		       V42_PROTOCOL_FLAGS_SLOW <= V42_PROTOCOL_FLAGS,
+	       "protocol flag run does not fit the detector's history");
+
+/* The bits that many flags fill, end to end. */
+static uint64_t detector_flags_mask(const struct modem *m)
+{
+	unsigned flags = m->rx_rate > V42_PROTOCOL_FLAGS_SLOW_RATE ?
+		V42_PROTOCOL_FLAGS : V42_PROTOCOL_FLAGS_SLOW;
+
+	return (UINT64_C(1) << (8u * flags)) - 1u;
+}
 #define DETECTOR_FALLBACK_RATE 57600
 
 _Static_assert(V42_ANSWER_REPLY_PATTERNS >=
@@ -427,6 +440,29 @@ static int detector_ec_required(const struct modem *m)
 		m->sregs[SREG_EC] == 5;
 }
 
+/* What detection saw and how it ended. bits are what came in while it ran
+ * and ms their time at the present rate; zeros of them were not marks, so
+ * none at all is a peer idling and half of them a peer we cannot read. */
+static void detector_report(struct modem *m, const char *why)
+{
+	struct detect_state *d = &m->packer.detector;
+
+	if (d->reported)
+		return;
+	d->reported = true;
+	modem_diag(m, "v42-detect ec=%d answer=%02x%02x matched=%d text=%u ms=%u bits=%u zeros=%u why=%s",
+		d->ec_enable ? 1 : 0, d->rx_pattern[0], d->rx_pattern[1], d->rx_count,
+		d->text.length,
+		m->rx_rate ? (unsigned)((uint64_t)d->rx_bits * 1000u / m->rx_rate) : 0u,
+		(unsigned)d->rx_bits, (unsigned)d->rx_zero_bits, why);
+}
+
+void modem_detector_report_unfinished(struct modem *m)
+{
+	if (m != NULL && m->put_bits == modem_detector_put_bits)
+		detector_report(m, "hangup");
+}
+
 static void detector_finish(struct modem *m)
 {
 	struct detect_state *d = &m->packer.detector;
@@ -450,9 +486,10 @@ static void detector_finish(struct modem *m)
 	}
 
 	PACK_DBG("detector finished.\n");
-	modem_diag(m, "v42-detect ec=%d answer=%02x%02x matched=%d text=%u",
-		d->ec_enable ? 1 : 0, residue_pattern[0], residue_pattern[1], d->rx_count,
-		d->text.length);
+	detector_report(m, d->ec_enable ?
+		(d->by_flags ? "flags" : m->caller ? "adp" : "odp") :
+		d->text.confirmed ? "text" :
+		d->rx_count == DETECTOR_MATCH_CHARACTERS ? "v14" : "timeout");
 	m->packer.detector.tx_count = 0;
 	m->bit_timer = 0;
 	m->bit_timer_func = NULL;
@@ -716,21 +753,31 @@ int modem_detector_put_bits(struct modem *m, int nbits, u8 *bit_buf, int bit_cnt
 	const u32 adp_marks = (1u << (1 + V42_DETECTION_MIN_MARK_BITS)) - 1u;
 	int ret = 0;
 	int finish = 0;
+	const uint64_t flags_mask = detector_flags_mask(m);
+	const uint64_t flags = UINT64_C(0x7e7e7e7e7e7e7e7e) & flags_mask;
 	u8 ch;
 	while(bit_cnt > 0) {
+		const u8 group = *bit_buf++ & ((0x1<<nbits)-1);
+
 		s->data<<= nbits;
-		s->data |= *bit_buf++ & ((0x1<<nbits)-1);
+		s->data |= group;
 		s->bit += nbits;
 		bit_cnt --;
 		ret++;
+		d->rx_history = (d->rx_history << nbits) | group;
+		if (d->rx_bits <= UINT32_MAX - (unsigned)nbits)
+			d->rx_bits += (unsigned)nbits;
+		for (int bit = 0; bit < nbits; ++bit)
+			d->rx_zero_bits += !((group >> bit) & 1u) && d->rx_zero_bits != UINT32_MAX;
 		/* Flags are synchronous eight-bit patterns, not async characters.
 		 * Require adjacent flags and inspect every newly received bit end. */
 		for (int bit = nbits - 1; bit >= 0; --bit) {
-			if (((s->data >> bit) & 0xffffu) != 0x7e7eu ||
+			if (((d->rx_history >> bit) & flags_mask) != flags ||
 			    d->ec_enable ||
 			    (d->text.confirmed && (!d->grace.active || d->grace.residue_start != 0)) ||
 			    (!m->caller && d->tx_count != 0))
 				continue;
+			d->by_flags = true;
 			if (!m->caller)
 				detector_start_adp_reply(m);
 			else {
@@ -808,6 +855,10 @@ void modem_detector_start(struct modem *m)
 	d->rx_count = 0;
 	d->tx_limit = m->caller ? 0 : 2 * V42_ANSWER_REPLY_PATTERNS;
 	d->ec_enable = 0;
+	d->rx_history = UINT64_MAX; /* No flag history before this carrier epoch. */
+	d->rx_bits = 0;
+	d->rx_zero_bits = 0;
+	d->reported = d->by_flags = false;
 	d->text = (struct raw_text_probe){0};
 	d->grace.active = false;
 	d->grace.length = 0;
@@ -848,6 +899,7 @@ static void modem_detector_reset_receive(struct modem *m)
 	if (!m->packer.detector.text.confirmed)
 		m->packer.detector.text = (struct raw_text_probe){0};
 	m->unpack = (struct bits_state){ .data = 0xffffu };
+	m->packer.detector.rx_history = UINT64_MAX;
 }
 
 

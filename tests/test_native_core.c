@@ -12762,6 +12762,75 @@ static bool test_v42_late_answer_detection(void)
 	return true;
 }
 
+/* On a fast link a disturbance's random bits hold two adjacent flags every
+ * second or two. Neither two nor three there are a peer in the protocol
+ * phase, whatever bit they start on and however the bits are grouped; four
+ * are. */
+static bool test_v42_protocol_flags_at_speed(void)
+{
+	/* Bit by bit at each of eight offsets, then in octets with every flag
+	 * astride two of them. */
+	for (unsigned offset = 0; offset < 9u; ++offset) {
+		struct modem_driver driver = {
+			.name = "fast V.42 flags", .start = unused_start,
+			.stop = unused_stop, .ioctl = unused_control,
+		};
+		struct modem *m = create_compat_modem(&driver, "fast V.42 flags");
+		struct dp dp = { .id = DP_V34, .modem = m };
+		uint8_t marks[40], flag[8] = { 0, 1, 1, 1, 1, 1, 1, 0 };
+		/* A mark, the flags' bits, and marks to the octet's end. */
+		uint8_t astride[5] = { 0xbf, 0x3f, 0x3f, 0x3f, 0x7f };
+		const bool octets = offset == 8u;
+
+		CHECK(m != NULL && modem_ec_init(m) == 0, "fast flags allocation failed");
+		m->dp = &dp;
+		m->caller = 1;
+		m->tx_rate = m->rx_rate = 33600;
+		m->cfg.ec = m->cfg.ec_detector = 1;
+		m->sregs[SREG_QUIET] = 1;
+		modem_dp_connected(m);
+		memset(marks, 1, sizeof(marks));
+		if (!octets)
+			CHECK(modem_put_bits(m, 1, marks, (int)(16u + offset)) == (int)(16u + offset),
+			      "fast flags lead-in failed");
+		for (unsigned run = 2; run <= 3u; ++run) {
+			if (octets) {
+				/* The first octet, run - 1 middle ones and the last. */
+				CHECK(modem_put_bits(m, 8, astride, 1) == 1 &&
+				      modem_put_bits(m, 8, astride + 1, (int)run - 1) == (int)run - 1 &&
+				      modem_put_bits(m, 8, astride + 4, 1) == 1,
+				      "stray flags in octets failed");
+			} else {
+				for (unsigned i = 0; i < run; ++i)
+					CHECK(modem_put_bits(m, 1, flag, 8) == 8, "stray flag failed");
+			}
+			CHECK(modem_put_bits(m, 1, marks, sizeof(marks)) == sizeof(marks) &&
+			      m->get_bits == modem_detector_get_bits &&
+			      m->put_bits == modem_detector_put_bits,
+			      "%u stray flags at offset %u ended detection", run, offset);
+		}
+		if (octets) {
+			CHECK(modem_put_bits(m, 8, astride, 4) == 4 &&
+			      m->get_bits == modem_detector_get_bits,
+			      "three flags and a part ended detection in octets");
+			CHECK(modem_put_bits(m, 8, astride + 4, 1) == 1, "last octet failed");
+		} else {
+			for (unsigned i = 0; i < 4u; ++i) {
+				CHECK(m->get_bits == modem_detector_get_bits,
+				      "%u flags at offset %u ended detection", i, offset);
+				CHECK(modem_put_bits(m, 1, flag, 8) == 8, "protocol flag failed");
+			}
+		}
+		CHECK(m->get_bits == modem_hdlc_get_bits && m->put_bits == modem_hdlc_put_bits &&
+		      m->cfg.ec && m->state == STATE_EC_ESTAB,
+		      "four flags at offset %u did not start the protocol", offset);
+		m->dp = NULL;
+		modem_ec_exit(m);
+		modem_delete(m);
+	}
+	return true;
+}
+
 static bool test_v42_late_protocol_after_retrain(void)
 {
 	struct modem_driver driver = {
@@ -13463,6 +13532,7 @@ int main(void)
 		{ "V.42 partial reply at raw boundary", test_partial_adp_tail },
 		{ "V.42 late answer detection", test_v42_late_answer_detection },
 		{ "V.42 late protocol after retrain", test_v42_late_protocol_after_retrain },
+		{ "V.42 protocol flags on a fast link", test_v42_protocol_flags_at_speed },
 		{ "V.42 late originator detection", test_v42_late_originator_detection },
 		{ "V.42 early raw text", test_v42_raw_text_detection },
 		{ "V.42 optional detection gives late LAPM 600 ms", test_v42_optional_raw_grace },

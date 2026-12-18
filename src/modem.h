@@ -210,6 +210,15 @@ enum {
 	V42_DETECTION_MAX_PATTERN_BITS = 2 * (10 + V42_DETECTION_MAX_MARK_BITS),
 	V42_ORIGINATOR_MATCH_PATTERNS = 2,
 	V42_MINIMUM_ANSWER_PATTERNS = 10,
+	/* Adjacent flags that show a peer already in the protocol phase. Two
+	 * turn up in the random bits of a disturbed line about every two
+	 * seconds at 33 600 bit/s, four once in a day and a half. Up to
+	 * V42_PROTOCOL_FLAGS_SLOW_RATE the old two are kept: random bits come
+	 * fourteen times slower there, and recorded V.22bis peers were
+	 * qualified with two. */
+	V42_PROTOCOL_FLAGS = 4,
+	V42_PROTOCOL_FLAGS_SLOW = 2,
+	V42_PROTOCOL_FLAGS_SLOW_RATE = 2400,
 	/* A longer bounded reply gives a damaged pattern room to recover. */
 	V42_ANSWER_REPLY_PATTERNS = 16,
 	V42_PROTOCOL_PREAMBLE_FLAGS = 16,
@@ -503,6 +512,13 @@ struct modem {
 			int rx_count;
 			u8 rx_pattern[2];
 			int ec_enable;
+			/* The last received bits, newest lowest, for the flag test. */
+			uint64_t rx_history;
+			/* Received while detecting, for the diagnostics line, which
+			 * is written once; whether flags ended the detection. */
+			uint32_t rx_bits;
+			uint32_t rx_zero_bits;
+			bool reported, by_flags;
 			/* Hold a short text prefix until raw mode is unambiguous. */
 			struct raw_text_probe text;
 			struct {
@@ -709,6 +725,8 @@ extern int  modem_async_get_bits(struct modem *m,int nbits,u8 *buf,int cnt);
 extern int  modem_async_put_bits(struct modem *m,int nbits,u8 *buf,int cnt);
 extern int modem_link_supports_v42(const struct modem *m);
 extern void modem_detector_start(struct modem *m);
+/* The detection diagnostics line for a call that ends while still detecting. */
+extern void modem_detector_report_unfinished(struct modem *m);
 extern int  modem_detector_get_bits(struct modem *m,int nbits,u8 *buf,int cnt);
 extern int  modem_detector_put_bits(struct modem *m,int nbits,u8 *buf,int cnt);
 extern void modem_hdlc_start(struct modem *m);
