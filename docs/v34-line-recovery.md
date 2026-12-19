@@ -131,6 +131,56 @@ modem.
 | `resync-failed s_ms=` | S came, the exchange failed later |
 | `resync-heard ms=` | a Final arrived `ms` after the link resumed |
 | `resync-unheard ms=` | none arrived; the whole training starts |
+| `symbol-rate withheld baud=3429 after=resync-unheard` | that training is tried without 24 000/7 baud |
+| `symbol-rate kept-out baud=3429` | it came up at 3200 baud: 24 000/7 stays out for the rest of the call |
+| `symbol-rate restored baud=3429` | it did not: what was offered before is offered again, and the call is not asked a second time |
+
+#### A cut that is no whole number of symbols
+
+What the resync cannot make up is a part of a symbol interval. A network
+cuts whole packet intervals out of what we send, 80 samples at a time: 24,
+28, 30 and 32 symbols at 2400, 2800, 3000 and 3200 baud, but 34 2/7 at
+24 000/7 baud. After a whole number the peer still has its symbol timing
+and the exchange gives it back its place in the frames. After a part of one,
+a peer that is sent a dense constellation answers S and MP and reads
+nothing. On the four lines in December 2026 the resync was heard 38 times of
+39 at 2400 and 2800 baud and 4 times of 227 at 24 000/7, where each failure
+cost 3.7 s on top of the training it was meant to save; one call had 46 of
+them in five hours. A MultiTech on the bench did the same when cut by 80
+samples at 24 000/7 baud while sent 33 600 bit/s, five times of five, and
+was back by the resync each time at 3200 baud.
+
+So a resync that goes unheard while we send at 24 000/7 baud takes that
+symbol rate out of the call: the whole training that follows is tried
+without it and settles on 3200 baud, where the next cut is a whole number
+of symbols. The price is the one step from 33 600 to 31 200 bit/s at best.
+A calling station stops projecting a rate for 24 000/7 baud in INFO1c, an
+answering station starts its selection from 3200 and projects no more than
+3200 baud can carry, and our MP asks for no more than that either way;
+INFO0 says what it said before.
+
+It is a trial until that training has brought the call online at 3200
+baud. If the training starts over first, finds no bit rate in common, or
+(for a calling station) gets no answer; if an answering station finds that
+the caller projects nothing for 3200 baud; or if a calling station is
+answered with another symbol rate: then what was offered before is offered
+again and the call is left alone from then on.
+
+Only the verdict starts it (the exchange completed, we could hear, no Final
+came), whatever made the peer deaf. Not started: on a line that was told its
+symbol rate (`AT+V34B`), on a call that came to V.34 from V.90, when the
+timeline repair was trying what we receive at any time since the resync or
+the peer has run an exchange of its own since, when no bit rate that both
+ends allow fits 3200 baud, and when 3200 baud is not on offer.
+
+In the splice bench the far end stays deaf after the first resync, the
+training that follows comes up at 3200 baud, and the same cut again is
+recovered by the resync alone. A hardware modem on the bench did the same:
+one unheard resync at 24 000/7 baud, then four cuts at 3200 baud, each
+recovered by the resync 0.4 s after the exchange.
+
+Cuts at 19 200/7 baud, 27 3/7 symbols, are left as they are: no call has
+shown them.
 
 ### 5. Rate change and retrain
 
@@ -252,6 +302,17 @@ datapumps need up to 8 ms of every 20 ms in Phase 3 and Phase 4.
   and sends nothing until T401 runs out. Renewed on the resync path only.
 - Our receiver alone does not answer a peer's renegotiation S after an
   81-sample cut; the whole modem did after 170.
+- A second way to deal with a cut that is no whole number of symbols was
+  tried and not taken: move our own signal by the few samples that make the
+  cut whole (three later or four earlier for 80 samples at 24 000/7 baud)
+  before the resync. The bench modem then read us again 24 times of 24 and
+  the call kept 24 000/7 baud. But the cut has to be known exactly, from how
+  far our echo moved, and four reviews kept finding orders of events in
+  which that measure is wrong; and our own modem at the far end took a late
+  move for a loss of quality and started an exchange of its own into ours.
+- That collision of two recoveries, started in the same moment from both
+  ends, was once followed in the splice bench by a whole training that had
+  not completed thirty seconds later. Not looked into.
 - Whether hardware modems answer the resync in the field was known from one
   USR Courier call when this was written; a second, on 2026-12-19, answered
   it in 1.8 s.

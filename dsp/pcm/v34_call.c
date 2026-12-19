@@ -107,6 +107,7 @@ static bool stored_configuration_is_valid(const struct v34_call *call)
 	    !v34_full_retrain_is_valid(&call->retrain) ||
 	    call->retrain.detector.tone.local_role != call->local_role ||
 	    !pcm_host_echo_is_valid(&call->echo) ||
+	    (unsigned int)call->withhold > V34_WITHHOLD_GIVEN_UP ||
 	    call->echo_quiet_samples > PCM_ECHO_REFERENCE_HISTORY_SAMPLES ||
 	    (!call->round_trip_delay_stored &&
 	     call->round_trip_delay_samples != 0u) ||
@@ -427,11 +428,28 @@ enum v34_call_result v34_call_init_from_phase2(
 	return V34_CALL_OK;
 }
 
+/* The trial of leaving 24000/7 baud out is over: what was offered before is
+ * offered again, and the call is not asked a second time. */
+static void withhold_give_up(struct v34_call *call)
+{
+	call->local_info1 = call->withheld_info1;
+	call->phase4_configuration = call->withheld_phase4;
+	call->withhold = V34_WITHHOLD_GIVEN_UP;
+}
+
 static enum v34_call_result begin_retrain(
 	struct v34_call *call, bool retain_peer_tone)
 {
 	struct v34_call next = *call;
 
+	/* The whole training that tries without 24000/7 baud starts here; one
+	 * that starts before that has brought the call online ends the
+	 * trial, and the earlier offer is back. */
+	if (next.withhold == V34_WITHHOLD_ASKED) {
+		next.withhold = V34_WITHHOLD_TRYING;
+	} else if (next.withhold == V34_WITHHOLD_TRYING) {
+		withhold_give_up(&next);
+	}
 	if (!next.peer_info0_stored) {
 		if (next.stage != V34_CALL_PHASE2 ||
 		    v34_phase2_peer_info0(
@@ -647,6 +665,101 @@ enum v34_call_result v34_call_resync(struct v34_call *call)
 	return result;
 }
 
+/* Whether some bit rate that both ends allow, in both directions, exists at
+ * a symbol rate: the peer's MP of the training in force says what it allows. */
+static bool common_rate_fits(const struct v34_call *call, enum v34_symbol_rate rate)
+{
+	const struct v34_symbol_rate_parameters *limits = v34_symbol_rate_parameters(rate);
+	const struct v34_mp_parameters *ours = v34_mp_record_common_parameters(
+		&call->phase4_configuration.transmit_mp);
+	const struct v34_mp_parameters *theirs = call->state.phase4.peer_mp_received ?
+		v34_mp_record_common_parameters(&call->state.phase4.peer_mp) : NULL;
+
+	if (limits == NULL || ours == NULL || theirs == NULL)
+		return false;
+	uint16_t allowed = ours->data_rate_capability_mask & theirs->data_rate_capability_mask;
+	uint8_t ceiling = limits->maximum_primary_rate_2400_bps_units;
+	const uint8_t bounds[] = {
+		ours->maximum_call_to_answer_rate_2400_bps_units,
+		ours->maximum_answer_to_call_rate_2400_bps_units,
+		theirs->maximum_call_to_answer_rate_2400_bps_units,
+		theirs->maximum_answer_to_call_rate_2400_bps_units,
+	};
+
+	for (unsigned int index = 0; index < sizeof(bounds) / sizeof(bounds[0]); ++index)
+		if (bounds[index] < ceiling)
+			ceiling = bounds[index];
+	for (uint8_t units = limits->minimum_primary_rate_2400_bps_units;
+	     units != 0u && units <= ceiling && units <= 16u; ++units)
+		if ((allowed & (uint16_t)(1u << (units - 1u))) != 0u)
+			return true;
+	return false;
+}
+
+enum v34_call_result v34_call_withhold_symbol_rate(
+	struct v34_call *call, enum v34_symbol_rate rate)
+{
+	if (!v34_call_is_valid(call) || rate != V34_SYMBOL_RATE_3429)
+		return V34_CALL_INVALID_ARGUMENT;
+	if (call->withhold == V34_WITHHOLD_KEPT)
+		return V34_CALL_OK;
+	if (!v34_call_is_online(call))
+		return V34_CALL_INVALID_STATE;
+	if (call->withhold == V34_WITHHOLD_ASKED)
+		return V34_CALL_OK;
+	if (call->withhold != V34_WITHHOLD_NONE ||
+	    !common_rate_fits(call, V34_SYMBOL_RATE_3200))
+		return V34_CALL_INVALID_STATE;
+	struct v34_call next = *call;
+	const uint8_t limit = v34_frame_geometry_maximum_rate(V34_SYMBOL_RATE_3200);
+
+	next.withheld_info1 = next.local_info1;
+	next.withheld_phase4 = next.phase4_configuration;
+	/* Our MP asks for no more than 3200 baud carries, either way: left
+	 * at 33600, a peer that allows that much toward itself could have
+	 * it selected for a symbol rate that cannot map it. */
+	struct v34_mp_parameters *ours = v34_mp_record_common_parameters_mutable(
+		&next.phase4_configuration.transmit_mp);
+	uint8_t highest = ours == NULL ? 0u :
+		v34_mp_highest_enabled_rate(ours->data_rate_capability_mask, limit);
+
+	if (highest == 0u)
+		return V34_CALL_INVALID_STATE;
+	if (ours->maximum_call_to_answer_rate_2400_bps_units > highest)
+		ours->maximum_call_to_answer_rate_2400_bps_units = highest;
+	if (ours->maximum_answer_to_call_rate_2400_bps_units > highest)
+		ours->maximum_answer_to_call_rate_2400_bps_units = highest;
+	if (next.local_role == V34_CALLING_STATION) {
+		/* No rate projected for 24000/7: the answering station, which
+		 * selects, cannot take it for what it sends, and the two
+		 * directions go at one symbol rate. It has to have 3200. */
+		if (next.local_info1.calling.answer_transmit[V34_SYMBOL_RATE_3200]
+			    .projected_data_rate_2400_bps_units == 0u)
+			return V34_CALL_INVALID_STATE;
+		next.local_info1.calling.answer_transmit[rate] =
+			(struct v34_info1_probe_result){ 0 };
+	} else {
+		/* The selection at the next training starts from these and
+		 * settles the carrier that goes with them. */
+		struct v34_info1a *selected = &next.local_info1.answering;
+
+		if (!next.local_info0.low_carrier_3200_supported &&
+		    !next.local_info0.high_carrier_3200_supported)
+			return V34_CALL_INVALID_STATE;
+		if (selected->answer_to_call_symbol_rate == rate)
+			selected->answer_to_call_symbol_rate = V34_SYMBOL_RATE_3200;
+		if (selected->call_to_answer_symbol_rate == rate)
+			selected->call_to_answer_symbol_rate = V34_SYMBOL_RATE_3200;
+		if (selected->call_transmit.projected_data_rate_2400_bps_units > limit)
+			selected->call_transmit.projected_data_rate_2400_bps_units = limit;
+	}
+	next.withhold = V34_WITHHOLD_ASKED;
+	if (!v34_call_is_valid(&next))
+		return V34_CALL_INVALID_STATE;
+	*call = next;
+	return V34_CALL_OK;
+}
+
 /* A resync is for a peer that may not be reading us at all. While our data
  * receiver still runs, the peer's S has not come; once it has, the exchange's
  * own deadlines take over. */
@@ -682,6 +795,13 @@ static enum v34_call_result enter_phase3(struct v34_call *call)
 		    &call->state.phase2, &receive_gain) != V34_PHASE2_OK)
 		return V34_CALL_NUMERIC_FAILURE;
 	call->peer_info0_stored = true;
+	/* Tried without 24000/7 baud and the answering station selected
+	 * something other than 3200, whose bit rates were not looked at:
+	 * once more, with what was offered before. */
+	if (call->withhold == V34_WITHHOLD_TRYING &&
+	    (local.symbol_rate != V34_SYMBOL_RATE_3200 ||
+	     peer.symbol_rate != V34_SYMBOL_RATE_3200))
+		return begin_retrain(call, false);
 	call->peer_j_remaining_samples = peer_j_wait_samples(call,
 		call->state.phase2.state.info1.control.first_record_elapsed_samples);
 	result = initialize_phase3(call, &local, &peer, receive_gain);
@@ -709,6 +829,21 @@ static enum v34_call_result answer_info1c(struct v34_call *call)
 	result = v34_phase2_select_answerer_info1a(
 		&peer_info0, &call->local_info0, &peer,
 		&call->local_info1.answering, &selection.answering);
+	/* Tried without 24000/7 baud, and the caller projects nothing for
+	 * 3200: better the symbol rate that worked than a slower one, whose
+	 * bit rates were not looked at, or none. Select again from what was
+	 * offered before. */
+	if (call->withhold == V34_WITHHOLD_TRYING &&
+	    (result == V34_PHASE2_SELECTION_NO_COMMON_PROFILE ||
+	     (result == V34_PHASE2_SELECTION_OK &&
+	      (selection.answering.answer_to_call_symbol_rate != V34_SYMBOL_RATE_3200 ||
+	       selection.answering.call_to_answer_symbol_rate != V34_SYMBOL_RATE_3200)))) {
+		withhold_give_up(call);
+		selection = call->local_info1;
+		result = v34_phase2_select_answerer_info1a(
+			&peer_info0, &call->local_info0, &peer,
+			&call->local_info1.answering, &selection.answering);
+	}
 	if (result == V34_PHASE2_SELECTION_NO_COMMON_PROFILE)
 		return begin_retrain(call, false);
 	if (result != V34_PHASE2_SELECTION_OK ||
@@ -790,7 +925,10 @@ static enum v34_call_result advance_phase2(
 	/* V.34 11.2.2.2.4: an answerer missing INFO1c must initiate
 	 * full retrain or send INFOMARKSa, not retain Tone A indefinitely. */
 	if (event->kind == V34_PHASE2_EVENT_INFO1_RECOVERY_STARTED) {
-		if (call->local_role == V34_ANSWERING_STATION)
+		/* Also a calling station whose INFO1c without 24000/7 baud
+		 * got no answer: it starts over with what it offered before. */
+		if (call->local_role == V34_ANSWERING_STATION ||
+		    call->withhold == V34_WITHHOLD_TRYING)
 			return begin_retrain(call, false);
 		if (v34_retrain_detector_reset(&call->retrain.detector) !=
 		    V34_PHASE2_TONE_OK)
@@ -1195,6 +1333,14 @@ enum v34_call_result v34_call_sample(
 		      (result == V34_CALL_NO_COMMON_RATE ||
 		       result == V34_CALL_SEQUENCE_MISMATCH))))
 			retrain_requested = true;
+		/* The training that tries without 24000/7 baud found no rate
+		 * in common after all: once more, with what was offered
+		 * before, where it would otherwise end the call. */
+		if (call->withhold == V34_WITHHOLD_TRYING &&
+		    !call->state.phase4.online_announced &&
+		    (result == V34_CALL_NO_COMMON_RATE ||
+		     result == V34_CALL_SEQUENCE_MISMATCH))
+			retrain_requested = true;
 		/* Finish both B1 directions before recovery so the peer can observe
 		 * the complete retrain silence. Gross errors in this known all-one
 		 * frame must not become an online data connection. */
@@ -1262,8 +1408,21 @@ enum v34_call_result v34_call_sample(
 	if (echo_advanced && retrain_requested)
 		result = begin_retrain(call, false);
 	if (result == V34_CALL_OK && call->stage == V34_CALL_PHASE4 &&
-	    call->state.phase4.online_announced)
+	    call->state.phase4.online_announced) {
 		call->retrain_active = false;
+		if (call->withhold == V34_WITHHOLD_TRYING) {
+			/* A calling station cannot choose: if the answering one
+			 * took another symbol rate than 3200, later trainings
+			 * get the earlier offer back. */
+			if (call->state.phase4.transmit_data_active &&
+			    call->state.phase4.transmit.data.line.profile.symbol_rate !=
+				    V34_SYMBOL_RATE_3200) {
+				withhold_give_up(call);
+			} else {
+				call->withhold = V34_WITHHOLD_KEPT;
+			}
+		}
+	}
 	if (result == V34_CALL_OK && emitted.processed != call->stage &&
 		 call->stage != V34_CALL_RETRAIN_SILENCE)
 		result = reset_retrain_detector(call);

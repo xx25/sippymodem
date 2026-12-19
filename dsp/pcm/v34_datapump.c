@@ -226,6 +226,16 @@ struct v34_datapump {
 	struct v34_timeline_repair timeline;
 	/* The trials voided a running peer probe: probe again after them. */
 	bool timeline_probe_owed;
+	/* A resync went unheard while we sent at 24000/7 baud: the whole
+	 * training that follows is to leave that symbol rate out. */
+	bool withhold_fast_baud;
+	/* The line was told its symbol rate when the call began. */
+	bool symbol_rate_set;
+	/* How far that had got when it was last written to the log. */
+	enum v34_withhold_state withhold_logged;
+	/* Trials were run on what we receive while a resync's verdict was
+	 * owed: an answer may have been lost on us. */
+	bool resync_verdict_tried;
 	/* A resync is under way and has not turned into the whole training. */
 	bool resync_running;
 	/* A resync completed and the peer has yet to show that it reads us
@@ -586,6 +596,7 @@ static struct dp *create_v34(
 	datapump = calloc(1, sizeof(*datapump));
 	if (datapump == NULL)
 		return NULL;
+	datapump->symbol_rate_set = modem->v34_symbol_rate != 0u;
 	if ((from_pcm ?
 	     v34_call_init_from_phase2(
 		     &datapump->call, &configuration, &fallback.phase2) :
@@ -688,6 +699,7 @@ static void resync_verdict_arm(struct v34_datapump *datapump)
 	}
 	datapump->resync_verdict_owed = true;
 	datapump->resync_repolled = false;
+	datapump->resync_verdict_tried = false;
 	datapump->resync_verdict_paused = 0u;
 	datapump->resync_verdict_total = RESYNC_VERDICT_SAMPLES +
 		2u * datapump->call.round_trip_delay_samples;
@@ -723,6 +735,12 @@ static int start_local_recovery(struct v34_datapump *datapump, enum local_recove
 	splice_watch_report(datapump);
 	training = datapump->training;
 	call = datapump->call;
+	/* In the copy, like the training itself: kept only if that starts. */
+	bool withheld = datapump->withhold_fast_baud &&
+		recovery == LOCAL_RECOVERY_RETRAIN &&
+		v34_call_withhold_symbol_rate(&call, V34_SYMBOL_RATE_3429) == V34_CALL_OK;
+
+	datapump->withhold_fast_baud = false;
 	result = recovery == LOCAL_RECOVERY_DOWNSHIFT ? v34_call_downshift_receive(&call) :
 		recovery == LOCAL_RECOVERY_RESYNC ? v34_call_resync(&call) :
 		v34_call_start_retrain(&call);
@@ -749,6 +767,11 @@ static int start_local_recovery(struct v34_datapump *datapump, enum local_recove
 	datapump->resync_running = resync;
 	if (resync)
 		modem_diag_resync(datapump->dp.modem, false);
+	if (withheld && datapump->call.withhold == V34_WITHHOLD_TRYING &&
+	    datapump->withhold_logged != V34_WITHHOLD_TRYING) {
+		datapump->withhold_logged = V34_WITHHOLD_TRYING;
+		modem_diag(datapump->dp.modem, "symbol-rate withheld baud=3429 after=resync-unheard");
+	}
 	if (unconfirmed) {
 		/* The link resumed after this training has to ask the peer at
 		 * once, not wait out the T401 of the resync's own enquiry. */
@@ -1759,6 +1782,9 @@ static int process_v34(
 		uint32_t heard;
 		bool expired = false;
 
+		if (v34_timeline_repair_is_running(&datapump->timeline))
+			datapump->resync_verdict_tried = true;
+
 		if (!modem_ec_heard(dp->modem, &heard)) {
 			resync_verdict_end(datapump);
 		} else if (heard != datapump->resync_heard) {
@@ -1784,6 +1810,30 @@ static int process_v34(
 			    datapump->resync_verdict_samples <= datapump->resync_verdict_total / 2u)
 				datapump->resync_repolled = modem_ec_repeat_enquiry(dp->modem);
 		} else {
+			/* We could hear all that time and the peer, which had
+			 * answered the exchange, read nothing. At 24000/7 baud
+			 * that is what a cut of a packet interval in what we
+			 * send does: 34 2/7 symbol intervals, where the resync
+			 * can make up only whole ones (38 of 39 were heard at
+			 * 2400 and 2800 baud on the live lines in December 2026,
+			 * 4 of 227 at 24000/7). Such cuts come again, every few
+			 * minutes on some trunks, and at 3200 baud a packet
+			 * interval is a whole 32 symbols: so the training that
+			 * follows leaves the fast symbol rate out, at the cost
+			 * of the one step from 33600 to 31200 bit/s. Not on a
+			 * line that was told its symbol rate, not on a call that
+			 * came here from V.90, whose next training may go back
+			 * there, and not when trials were run on what we receive
+			 * since the resync: an answer could have been lost on us. */
+			const struct v34_phase4_exchange *phase4 = &datapump->call.state.phase4;
+
+			datapump->withhold_fast_baud = !datapump->symbol_rate_set &&
+				datapump->pcm_restart == NULL &&
+				!datapump->resync_verdict_tried &&
+				!v34_timeline_repair_is_running(&datapump->timeline) &&
+				phase4->transmit_data_active &&
+				phase4->transmit.data.line.profile.symbol_rate ==
+					V34_SYMBOL_RATE_3429;
 			expired = true;
 		}
 		if (expired) {
@@ -1807,6 +1857,13 @@ static int process_v34(
 	 * apart, before it tried a rate change of its own. Ask it ourselves: a
 	 * probe left unanswered is dealt with below, as after a splice. Only a
 	 * receiver that hears can ask. */
+	/* What became of leaving 24000/7 baud out, once it is known. */
+	if (datapump->withhold_logged == V34_WITHHOLD_TRYING &&
+	    datapump->call.withhold != V34_WITHHOLD_TRYING) {
+		datapump->withhold_logged = datapump->call.withhold;
+		modem_diag(dp->modem, "symbol-rate %s baud=3429",
+			datapump->call.withhold == V34_WITHHOLD_KEPT ? "kept-out" : "restored");
+	}
 	if (training_session_is_online(&datapump->training) &&
 	    datapump->splice_guard.state == SPLICE_GUARD_IDLE &&
 	    !v34_timeline_repair_is_running(&datapump->timeline)) {
@@ -1957,8 +2014,10 @@ static int process_v34(
 						1000u / MODEM_RATE));
 				resync_verdict_arm(datapump);
 			} else if (datapump->resync_verdict_owed) {
-				/* The peer's own short exchange came between. */
+				/* The peer's own short exchange came between: what
+				 * follows is no verdict on our resync's symbol rate. */
 				resync_verdict_arm(datapump);
+				datapump->resync_verdict_tried = true;
 			}
 		}
 		bool frame_received = observation.processed == V34_CALL_PHASE4 &&

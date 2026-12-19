@@ -203,7 +203,8 @@ only, `2` toward the far end, `3` toward us, `4` burst, `5` level, `6` peer
 retrain, `7` phase hit, `8` bursts then an echo move, `9` far end left
 deaf, `a` cut toward us with the echo unmoved, `b` echo moves twice, `c`
 far end still deaf after the resync, `d` as `c` and the far end retrains
-by itself. An empty value runs all of them.
+by itself, `e` far end's link layer deaf while it polls on, `f` as `c` and
+the same cut again after the training. An empty value runs all of them.
 
 | Setting | Meaning |
 | --- | --- |

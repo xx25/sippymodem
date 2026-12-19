@@ -75,11 +75,28 @@ struct v34_call_observation {
 	} events;
 };
 
+/* How far leaving 24000/7 baud out has got: asked for on the online call;
+ * the whole training that tries without it under way; that training having
+ * brought the call online, so it stays out; or the trial given up and the
+ * earlier offer back for good. */
+enum v34_withhold_state {
+	V34_WITHHOLD_NONE,
+	V34_WITHHOLD_ASKED,
+	V34_WITHHOLD_TRYING,
+	V34_WITHHOLD_KEPT,
+	V34_WITHHOLD_GIVEN_UP,
+};
+
 /* Own one continuous post-V.8 V.34 sample timeline. Phase storage is reused at
  * exact handoff boundaries. Calls on one instance must be serialized. */
 struct v34_call {
 	union v34_call_state state;
 	struct pcm_host_echo echo;
+	/* The local INFO1 and the Phase 4 configuration from before 24000/7
+	 * baud was left out. */
+	union v34_local_info1 withheld_info1;
+	struct v34_phase4_exchange_configuration withheld_phase4;
+	enum v34_withhold_state withhold;
 	struct v34_echo_timing echo_timing;
 	struct v34_data_startup_preparation data_preparation;
 	union v34_local_info1 local_info1;
@@ -144,6 +161,30 @@ enum v34_call_result v34_call_downshift_receive(struct v34_call *call);
  * round trip, where the exchange's own deadline would wait three. Refused
  * with INVALID_STATE on a call through circuit multiplication equipment. */
 enum v34_call_result v34_call_resync(struct v34_call *call);
+
+/* Take 24000/7 baud no longer, from the next whole training on: a calling
+ * station's INFO1c stops projecting a rate for it, which keeps the answering
+ * station from selecting it, and an answering station starts its own
+ * selection from 3200 baud. What INFO0 says is left alone, and so is the
+ * training in force. A network cuts whole packet intervals out of what we
+ * send, 80 samples, which is 32 symbol intervals at 3200 baud and 34 2/7 at
+ * 24000/7: after a part of an interval a peer may not be brought back by the
+ * resync (see docs/v34-line-recovery.md).
+ *
+ * It is a trial until the next whole training has brought the call online at
+ * 3200 baud: if that training starts over, finds no bit rate in common or,
+ * for a calling station, gets no answer; if an answering station finds that
+ * the caller projects nothing for 3200 baud; or if a calling station is
+ * answered with another symbol rate: then what was offered before is
+ * offered again and the call is not asked a second time (see
+ * v34_withhold_state).
+ *
+ * OK also when it is already so. INVALID_ARGUMENT for any other symbol
+ * rate. INVALID_STATE when the call is not online, when 3200 baud is not on
+ * offer (a call held to another rate), when no bit rate that both ends
+ * allow fits 3200 baud, or when the trial has been given up. */
+enum v34_call_result v34_call_withhold_symbol_rate(
+	struct v34_call *call, enum v34_symbol_rate rate);
 
 /* Transfer the online line owners to the reciprocal MP-prime cleardown.
  * The outer modem lifecycle supplies the bounded peer-response deadline. */

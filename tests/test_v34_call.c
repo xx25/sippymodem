@@ -2305,6 +2305,248 @@ static struct v34_call_configuration fallback_configuration(
 	return selected;
 }
 
+/* A station that leaves 24000/7 baud out keeps the training it has, and gets
+ * 3200 baud both ways from the next whole training, whichever station it is
+ * and whichever starts that training. An answering station that projected
+ * 33600 bit/s, which 3200 baud cannot carry, projects 31200. Then the symbol
+ * rate stays out. */
+static bool check_withheld_symbol_rate(unsigned int round, uint8_t rate_units)
+{
+	enum v34_station_role withholding = (round & 1u) != 0u ?
+		V34_ANSWERING_STATION : V34_CALLING_STATION;
+	enum v34_station_role retraining = (round & 2u) != 0u ?
+		V34_ANSWERING_STATION : V34_CALLING_STATION;
+	struct endpoint caller = { .verify_mapping_frames = true };
+	struct endpoint answerer = { .verify_mapping_frames = true, .transmit_bit = 1u };
+	struct endpoint *station = withholding == V34_CALLING_STATION ? &caller : &answerer;
+	struct channel channel = { 0 };
+	struct v34_call_configuration call_config = symmetric_configuration(
+		V34_CALLING_STATION, V34_SYMBOL_RATE_3429, rate_units);
+	struct v34_call_configuration answer_config = symmetric_configuration(
+		V34_ANSWERING_STATION, V34_SYMBOL_RATE_3429, rate_units);
+	const uint8_t at_3200 = rate_units < 13u ? rate_units : 13u;
+
+	call_config.local_info0.low_carrier_3200_supported = true;
+	answer_config.local_info0.low_carrier_3200_supported = true;
+	call_config.local_info1.calling.answer_transmit[V34_SYMBOL_RATE_3200] =
+		(struct v34_info1_probe_result){
+			.projected_data_rate_2400_bps_units = at_3200,
+		};
+	CHECK(v34_call_init(&caller.call, &call_config) == V34_CALL_OK &&
+	      v34_call_withhold_symbol_rate(&caller.call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_INVALID_STATE &&
+	      v34_call_init(&answerer.call, &answer_config) == V34_CALL_OK &&
+	      run_initialized_pair(&caller, &answerer, &channel),
+	      "withholding fixture did not connect in round %u at %u", round,
+	      (unsigned)rate_units);
+	CHECK(caller.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3429 &&
+	      answerer.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3429,
+	      "withholding fixture started at symbol rates %d and %d in round %u at %u",
+	      (int)caller.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate,
+	      (int)answerer.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate, round, (unsigned)rate_units);
+	CHECK(v34_call_withhold_symbol_rate(&station->call, V34_SYMBOL_RATE_2743) ==
+		      V34_CALL_INVALID_ARGUMENT &&
+	      v34_call_withhold_symbol_rate(&station->call, V34_SYMBOL_RATE_3200) ==
+		      V34_CALL_INVALID_ARGUMENT &&
+	      v34_call_withhold_symbol_rate(NULL, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_INVALID_ARGUMENT,
+	      "another symbol rate could be withheld");
+	/* No bit rate that both ends allow fits 3200 baud: refused. That is
+	 * so when we may only run 33600 bit/s, or that and 2400, which 3200
+	 * baud does not carry either, and when the peer's MP said as much. */
+	for (unsigned int narrowing = 0; narrowing < 3u; ++narrowing) {
+		struct v34_call narrow = station->call;
+		struct v34_mp_record *record = narrowing == 2u ?
+			&narrow.state.phase4.peer_mp :
+			&narrow.phase4_configuration.transmit_mp;
+
+		v34_mp_record_common_parameters_mutable(record)->data_rate_capability_mask =
+			narrowing == 1u ? 0x2001u : 0x2000u;
+		struct v34_call narrow_before = narrow;
+
+		CHECK(v34_call_withhold_symbol_rate(&narrow, V34_SYMBOL_RATE_3429) !=
+			      V34_CALL_OK &&
+		      !memcmp(&narrow, &narrow_before, sizeof(narrow)),
+		      "narrowing %u: a call with no rate for 3200 baud gave up 24000/7 in round %u",
+		      narrowing, round);
+	}
+	if (withholding == V34_ANSWERING_STATION) {
+		struct v34_call high = answerer.call;
+
+		high.local_info1.answering.call_transmit
+			.projected_data_rate_2400_bps_units = 14u;
+		CHECK(v34_call_is_valid(&high) &&
+		      v34_call_withhold_symbol_rate(&high, V34_SYMBOL_RATE_3429) ==
+			      V34_CALL_OK &&
+		      high.local_info1.answering.call_transmit
+			      .projected_data_rate_2400_bps_units == 13u &&
+		      high.local_info1.answering.call_to_answer_symbol_rate ==
+			      V34_SYMBOL_RATE_3200,
+		      "an answering station went on projecting %u at symbol rate %d",
+		      (unsigned)high.local_info1.answering.call_transmit
+			      .projected_data_rate_2400_bps_units,
+		      (int)high.local_info1.answering.call_to_answer_symbol_rate);
+	}
+	CHECK(v34_call_withhold_symbol_rate(&station->call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_OK && station->call.withhold == V34_WITHHOLD_ASKED &&
+	      v34_call_withhold_symbol_rate(&station->call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_OK && station->call.withhold == V34_WITHHOLD_ASKED &&
+	      v34_call_is_online(&station->call) &&
+	      station->call.local_info0.symbol_rate_3429_supported &&
+	      station->call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3429,
+	      "withholding touched the training in force in round %u", round);
+	/* Our MP asks for no more than 3200 baud carries from here on. */
+	const struct v34_mp_parameters *asked = v34_mp_record_common_parameters(
+		&station->call.phase4_configuration.transmit_mp);
+
+	CHECK(asked != NULL && asked->maximum_call_to_answer_rate_2400_bps_units <= 13u &&
+	      asked->maximum_answer_to_call_rate_2400_bps_units <= 13u &&
+	      asked->maximum_call_to_answer_rate_2400_bps_units != 0u,
+	      "the MP of a withholding station still asks for more than 3200 baud carries");
+	caller.mapping_frames_received = 0;
+	answerer.mapping_frames_received = 0;
+	CHECK(run_pair_until_frames(&caller, &answerer, &channel, 16u) &&
+	      caller.receive_errors == 0u && answerer.receive_errors == 0u &&
+	      station->call.withhold == V34_WITHHOLD_ASKED,
+	      "data stopped when the symbol rate was withheld in round %u", round);
+	CHECK(retrain_online_pair(&caller, &answerer, &channel, retraining),
+	      "the training after withholding failed in round %u at %u", round,
+	      (unsigned)rate_units);
+	CHECK(caller.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3200 &&
+	      caller.call.state.phase4.data_startup.receive
+		      .transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3200 &&
+	      answerer.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3200 &&
+	      answerer.call.state.phase4.data_startup.receive
+		      .transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3200,
+	      "round %u trained at symbol rates %d and %d", round,
+	      (int)caller.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate,
+	      (int)answerer.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate);
+	CHECK(station->call.withhold == V34_WITHHOLD_KEPT &&
+	      answerer.call.local_info1.answering.call_transmit
+		      .projected_data_rate_2400_bps_units <= 13u &&
+	      v34_call_withhold_symbol_rate(&station->call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_OK && station->call.withhold == V34_WITHHOLD_KEPT,
+	      "round %u ended in state %d projecting %u", round, (int)station->call.withhold,
+	      (unsigned)answerer.call.local_info1.answering.call_transmit
+		      .projected_data_rate_2400_bps_units);
+	/* And a later training does not bring it back. */
+	CHECK(retrain_online_pair(&caller, &answerer, &channel, retraining) &&
+	      caller.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3200 &&
+	      answerer.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3200 &&
+	      station->call.withhold == V34_WITHHOLD_KEPT,
+	      "a second training brought 24000/7 baud back in round %u", round);
+	return true;
+}
+
+static bool test_withheld_symbol_rate(void)
+{
+	for (unsigned int round = 0; round < 4u; ++round)
+		if (!check_withheld_symbol_rate(round, 10u) ||
+		    !check_withheld_symbol_rate(round, 12u))
+			return false;
+	return true;
+}
+
+/* An answering station leaves 24000/7 baud out, and the caller projects
+ * nothing for 3200 baud: a caller like that falls back to 2400 baud on a
+ * retrain. Better the symbol rate that worked: the selection is made
+ * again from what was offered before, in the same training, and the call is
+ * not asked a second time. Two stations that have nothing else refuse. */
+static bool test_withheld_symbol_rate_given_up(void)
+{
+	struct endpoint caller = { .verify_mapping_frames = true };
+	struct endpoint answerer = { .verify_mapping_frames = true, .transmit_bit = 1u };
+	struct channel channel = { 0 };
+	struct v34_call_configuration call_config = symmetric_configuration(
+		V34_CALLING_STATION, V34_SYMBOL_RATE_3429, 10u);
+	struct v34_call_configuration answer_config =
+		fallback_configuration(V34_ANSWERING_STATION);
+
+	CHECK(v34_call_init(&caller.call, &call_config) == V34_CALL_OK &&
+	      v34_call_init(&answerer.call, &answer_config) == V34_CALL_OK &&
+	      run_initialized_pair(&caller, &answerer, &channel),
+	      "fast-only caller fixture did not connect");
+	/* The caller projects nothing for 3200 baud to fall back on. */
+	struct v34_call caller_before = caller.call;
+
+	CHECK(v34_call_withhold_symbol_rate(&caller.call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_INVALID_STATE &&
+	      !memcmp(&caller_before, &caller.call, sizeof(caller_before)),
+	      "a caller with nothing else to offer gave up 24000/7 baud");
+	/* Let the answering station's MP ask for all there is, so that the
+	 * trial has something to take down and giving it up something to put
+	 * back; the caller's own MP keeps the rates where the fixture runs. */
+	struct v34_mp_parameters *wide = v34_mp_record_common_parameters_mutable(
+		&answerer.call.phase4_configuration.transmit_mp);
+
+	wide->maximum_call_to_answer_rate_2400_bps_units = 14u;
+	wide->maximum_answer_to_call_rate_2400_bps_units = 14u;
+	wide->data_rate_capability_mask |= (uint16_t)((1u << 12) | (1u << 13));
+	CHECK(v34_call_is_valid(&answerer.call), "the widened MP is no valid configuration");
+	struct v34_call answer_before = answerer.call;
+
+	CHECK(v34_call_withhold_symbol_rate(&answerer.call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_OK && answerer.call.withhold == V34_WITHHOLD_ASKED,
+	      "the answering station could not withhold");
+	wide = v34_mp_record_common_parameters_mutable(
+		&answerer.call.phase4_configuration.transmit_mp);
+	CHECK(wide->maximum_call_to_answer_rate_2400_bps_units == 13u &&
+	      wide->maximum_answer_to_call_rate_2400_bps_units == 13u,
+	      "a withholding station's MP asks for %u and %u",
+	      (unsigned)wide->maximum_call_to_answer_rate_2400_bps_units,
+	      (unsigned)wide->maximum_answer_to_call_rate_2400_bps_units);
+	CHECK(retrain_online_pair(&caller, &answerer, &channel, V34_ANSWERING_STATION),
+	      "the training with a fast-only caller failed");
+	wide = v34_mp_record_common_parameters_mutable(
+		&answerer.call.phase4_configuration.transmit_mp);
+	CHECK(!memcmp(&answerer.call.phase4_configuration, &answer_before.phase4_configuration,
+		      sizeof(answerer.call.phase4_configuration)) &&
+	      wide->maximum_call_to_answer_rate_2400_bps_units == 14u &&
+	      wide->maximum_answer_to_call_rate_2400_bps_units == 14u,
+	      "giving the trial up did not bring the Phase 4 configuration back");
+	CHECK(answerer.call.withhold == V34_WITHHOLD_GIVEN_UP &&
+	      caller.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3429 &&
+	      answerer.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate == V34_SYMBOL_RATE_3429,
+	      "a fast-only caller left the call in state %d at symbol rate %d",
+	      (int)answerer.call.withhold,
+	      (int)answerer.call.state.phase4.data_startup.transmit
+		      .mapping.transmitting_profile.symbol_rate);
+	CHECK(v34_call_withhold_symbol_rate(&answerer.call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_INVALID_STATE,
+	      "a call that had given the trial up was asked again");
+	/* An answering station without a 3200 carrier refuses too. */
+	struct endpoint only_caller = { .verify_mapping_frames = true };
+	struct endpoint only_answerer = { .verify_mapping_frames = true, .transmit_bit = 1u };
+	struct channel only_channel = { 0 };
+	struct v34_call_configuration only_answer = symmetric_configuration(
+		V34_ANSWERING_STATION, V34_SYMBOL_RATE_3429, 10u);
+
+	CHECK(v34_call_init(&only_caller.call, &call_config) == V34_CALL_OK &&
+	      v34_call_init(&only_answerer.call, &only_answer) == V34_CALL_OK &&
+	      run_initialized_pair(&only_caller, &only_answerer, &only_channel),
+	      "fast-only pair did not connect");
+	struct v34_call answerer_before = only_answerer.call;
+
+	CHECK(v34_call_withhold_symbol_rate(&only_answerer.call, V34_SYMBOL_RATE_3429) ==
+		      V34_CALL_INVALID_STATE &&
+	      !memcmp(&answerer_before, &only_answerer.call, sizeof(answerer_before)),
+	      "an answering station without a 3200 carrier gave up 24000/7 baud");
+	return true;
+}
+
 static bool check_info1_fallback(bool pcma)
 {
 	struct v34_call_configuration caller_config =
@@ -3630,6 +3872,8 @@ int main(void)
 		{ "local receive rate downshift", test_local_downshift },
 		{ "local resync at unchanged rates", test_local_resync },
 		{ "resync after a cut in what we send", test_resync_after_outgoing_cut },
+		{ "withheld symbol rate", test_withheld_symbol_rate },
+		{ "withheld symbol rate given up", test_withheld_symbol_rate_given_up },
 		{ "no resync through circuit multiplication", test_resync_refused_through_cme },
 		{ "reciprocal zero-rate cleardown", test_cleardown },
 		{ "cleardown waits for peer MP-prime", test_cleardown_waits_for_prime },
