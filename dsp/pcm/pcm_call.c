@@ -2576,11 +2576,30 @@ static enum pcm_call_result observe_retrain_tone(
 	struct pcm_call *call, int16_t received_sample)
 {
 	struct v34_full_retrain observed = call->retrain;
+	bool require_silence = true;
 	bool detected;
 
+	if (call->stage == PCM_CALL_PHASE2 &&
+	    call->local_role == V90_DIGITAL_MODEM &&
+	    call->state.phase2.stage == PCM_PHASE2_INFO1 &&
+	    call->state.phase2.state.info1.control.phase ==
+		    PHASE2_INFO1_RECOVERING) {
+		/* A synchronized INFO frame owns its carrier, including zero-bit
+		 * runs that resemble Tone A. Qualify tone only outside that frame. */
+		if (call->state.phase2.state.info1.control.receiver.frame.stage !=
+		    V34_PHASE2_INFO_SEARCH_SYNC)
+			return v34_retrain_detector_reset(&call->retrain.detector) ==
+				       V34_PHASE2_TONE_OK ?
+				       PCM_CALL_OK : PCM_CALL_NUMERIC_FAILURE;
+		/* V.90 9.2.1.2.6 conditions Tone A reception after the INFO1a
+		 * deadline. An analogue modem that missed INFO1d is still holding
+		 * the Tone A it sent before it (9.2.2.2.4): no silence precedes it.
+		 * Ordinary retrains retain their silence preamble. */
+		require_silence = false;
+	}
 	if (v34_retrain_detector_sample_owned(
 		    &observed.detector, received_sample,
-		    V34_RETRAIN_SILENCE_MAX_WINDOW_ENERGY, true,
+		    V34_RETRAIN_SILENCE_MAX_WINDOW_ENERGY, require_silence,
 		    &detected) != V34_PHASE2_TONE_OK)
 		return PCM_CALL_NUMERIC_FAILURE;
 	call->retrain = observed;

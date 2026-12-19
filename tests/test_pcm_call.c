@@ -2842,6 +2842,51 @@ static bool info1_retrain_preamble(
 	return true;
 }
 
+/* An analogue modem that missed INFO1d goes on holding the Tone A it sent
+ * before it (V.90 9.2.2.2.4): no silence precedes that tone. Once its INFO1a
+ * wait has ended, 9.2.1.2.6 has the digital modem answer Tone A with a
+ * retrain instead of waiting for a silence that will not come. */
+static bool info1_held_tone_after_deadline(
+	const struct pcm_call *initial, enum g711_law law)
+{
+	struct pcm_call call = *initial;
+	struct v34_phase2_tone_transmitter peer_tone;
+	bool recovered = false;
+
+	CHECK(initial->local_role == V90_DIGITAL_MODEM &&
+	      v34_phase2_tone_transmitter_init(
+		      &peer_tone, V34_ANSWERING_STATION,
+		      PHASE2_NOMINAL_AMPLITUDE) == V34_PHASE2_TONE_OK,
+	      "held INFO1 Tone A fixture did not initialize");
+	for (size_t sample = 0; sample < CALL_SAMPLE_LIMIT; ++sample) {
+		struct pcm_call_observation observation;
+		int16_t remote_sample;
+		uint8_t received;
+		uint8_t transmitted;
+
+		CHECK(v34_phase2_tone_transmitter_sample(
+			      &peer_tone, &remote_sample) == V34_PHASE2_TONE_OK,
+		      "held INFO1 Tone A stopped at %zu", sample);
+		received = encode_octet(law, remote_sample);
+		CHECK(pcm_call_octet(
+			      &call, received, decode_octet(law, received),
+			      &transmitted, &observation) == PCM_CALL_OK,
+		      "held INFO1 Tone A call failed at %zu", sample);
+		recovered |= observation.phase2.kind ==
+			PCM_PHASE2_EVENT_INFO1_RECOVERY_STARTED;
+		if (call.stage == PCM_CALL_RETRAIN_SILENCE) {
+			CHECK(recovered && call.retrain_active &&
+			      call.retrain.peer_tone_retained &&
+			      pcm_call_is_valid(&call),
+			      "law %u held Tone A retrain came before the INFO1a deadline",
+			      (unsigned int)law);
+			return true;
+		}
+	}
+	CHECK(false, "law %u held Tone A left the digital modem waiting",
+	      (unsigned int)law);
+}
+
 static bool check_initial_info1_retrain_tone(
 	enum g711_law law, enum pcm_protocol protocol)
 {
@@ -2904,6 +2949,8 @@ static bool check_initial_info1_retrain_tone(
 			      V34_PHASE2_TONE_ACQUIRE_SAMPLES / 2u),
 		      "law %u role %zu INFO1 preamble failed",
 		      (unsigned int)law, role);
+	CHECK(info1_held_tone_after_deadline(&retained[1], law),
+	      "law %u held INFO1 Tone A failed", (unsigned int)law);
 	marks = retained[1];
 	CHECK(initial_info1_marks_request_retrain(&marks, law) &&
 	      force_initial_info1_recovery(&retained[1], law) &&
