@@ -160,6 +160,9 @@ struct modem_test_case {
 	unsigned int answer_tone_prefix_ms;
 	unsigned int caller_delay_frames;
 	unsigned int answerer_s1_gap_samples;
+	/* The caller hears nothing for this long, from about 80 ms after it
+	 * reversed its V.32 calling carrier. */
+	unsigned int caller_reversal_gap_samples;
 	int32_t answerer_conditioning_shift_q16;
 	unsigned int minimum_caller_rate_signals;
 	unsigned int minimum_caller_rate_signal_sample;
@@ -2621,6 +2624,27 @@ static bool present_v34_info0(
 		pattern == INFO0_SINGLE_VALID ? valid_frames == 1 : valid_frames >= 2);
 }
 
+/* The V.32 calling carrier completes whole cycles in a media frame, so its
+ * projection keeps one phase from frame to frame until the caller reverses
+ * it. The first frame that carries it becomes the reference. */
+static bool calling_carrier_reversed(const int16_t *frame, double reference[2])
+{
+	const double step = 2 * acos(-1.0) * 1800 / MODEM_RATE;
+	double in_phase = 0.0, quadrature = 0.0;
+
+	for (unsigned int sample = 0; sample < SIP_FRAME_SAMPLES; ++sample) {
+		in_phase += frame[sample] * cos(step * sample);
+		quadrature += frame[sample] * sin(step * sample);
+	}
+	if (hypot(in_phase, quadrature) < 1000.0 * SIP_FRAME_SAMPLES)
+		return false;
+	if (reference[0] == 0.0 && reference[1] == 0.0) {
+		reference[0] = in_phase;
+		reference[1] = quadrature;
+	}
+	return in_phase * reference[0] + quadrature * reference[1] < 0.0;
+}
+
 static bool run_media_call(
 	const struct modem_test_case *test_case,
 	enum media_codec codec)
@@ -2671,6 +2695,9 @@ static bool run_media_call(
 	bool answerer_signal_seen = false;
 	bool answerer_carrier_seen = false;
 	bool answerer_s1_gap_injected = false;
+	double calling_reference[2] = { 0.0, 0.0 };
+	unsigned int reversal_gap_countdown = 0;
+	bool reversal_gap_injected = false;
 	bool establishment_quality_exercised = false;
 	uint32_t answerer_precarrier_noise = 0x42519554u;
 	unsigned int answerer_silence_frames = 0;
@@ -2919,6 +2946,21 @@ static bool run_media_call(
 			       &caller_rate_monitor, caller.transmit)),
 		      "%s training failed at the SIP media boundary",
 		      test_case->name);
+		if (test_case->caller_reversal_gap_samples != 0 &&
+		    !reversal_gap_injected) {
+			/* AC goes on at the answerer; the line loses it. The
+			 * second reversal is still a round trip away. */
+			if (reversal_gap_countdown != 0) {
+				if (--reversal_gap_countdown == 0) {
+					caller.erased_samples =
+						test_case->caller_reversal_gap_samples;
+					reversal_gap_injected = true;
+				}
+			} else if (calling_carrier_reversed(
+					   caller.transmit, calling_reference)) {
+				reversal_gap_countdown = 3;
+			}
+		}
 
 		CHECK(!impair_answerer_precarrier ||
 			      endpoint_replace_precarrier_silence(
@@ -2989,6 +3031,8 @@ static bool run_media_call(
 		answerer_silence_max = answerer_silence_frames;
 	CHECK(test_case->answerer_s1_gap_samples == 0 || answerer_s1_gap_injected,
 	      "%s did not exercise its S1 signal dip", test_case->name);
+	CHECK(test_case->caller_reversal_gap_samples == 0 || reversal_gap_injected,
+	      "%s did not exercise its turnaround dropout", test_case->name);
 	CHECK(test_case->establishment_quality_side == 0 || establishment_quality_exercised,
 	      "%s did not exercise pre-CONNECT quality recovery", test_case->name);
 	CHECK(online && (answerer_used_v8 || test_case->v34_info0_peer) &&
@@ -6663,6 +6707,26 @@ int main(void)
 			.answerer_tx_rate = 14400, .answerer_rx_rate = 14400,
 			.training_frame_limit = V32_TRAINING_FRAME_LIMIT,
 			.carrier_loss_samples = MODEM_RATE / 5,
+			.omit_answer_tone = true,
+			.automode = true, .answerer_fixed = true,
+			.require_lapm = true, .factory_transport = true,
+			.automatic_pcm_roles = true,
+		},
+		{
+			/* A recorded call: no answer tone recognised, a 900-ms
+			 * round trip, and AC lost for 100 ms just after the
+			 * caller's reversal. */
+			.id = DP_V92, .answerer_id = DP_V32BIS,
+			.connected_id = DP_V32BIS,
+			.name = "automatic V.32bis over a long circuit with a turnaround dropout",
+			.selection_command = "AT\r",
+			.answerer_selection_command = "AT+MS=132,0,14400,14400\r",
+			.caller_tx_rate = 14400, .caller_rx_rate = 14400,
+			.answerer_tx_rate = 14400, .answerer_rx_rate = 14400,
+			.training_frame_limit = V32_LONG_TRAINING_FRAME_LIMIT,
+			.carrier_loss_samples = MODEM_RATE / 5,
+			.caller_delay_frames = 45,
+			.caller_reversal_gap_samples = MODEM_RATE / 10,
 			.omit_answer_tone = true,
 			.automode = true, .answerer_fixed = true,
 			.require_lapm = true, .factory_transport = true,

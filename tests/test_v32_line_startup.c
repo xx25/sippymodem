@@ -20,6 +20,11 @@ enum {
 	TEST_TRANSITION_LIMIT = 800,
 	TEST_ROUND_TRIP_SAMPLES = 320,
 	TEST_LINE_EXCHANGE_LIMIT = 6 * SINGLE_TONE_SAMPLE_RATE,
+	/* A 900-ms round trip, as on an intercontinental packet route. */
+	TEST_LONG_ONE_WAY_SAMPLES = SINGLE_TONE_SAMPLE_RATE * 9 / 20,
+	TEST_LONG_EXCHANGE_LIMIT = 8 * SINGLE_TONE_SAMPLE_RATE,
+	TEST_DROPOUT_START_SAMPLES = SINGLE_TONE_SAMPLE_RATE * 8 / 100,
+	TEST_DROPOUT_SAMPLES = SINGLE_TONE_SAMPLE_RATE / 10,
 	TEST_RECORDING_SAMPLE_LIMIT = 120 * SINGLE_TONE_SAMPLE_RATE,
 };
 
@@ -379,19 +384,24 @@ static bool run_exchange(enum test_codec codec, unsigned int turnaround_hz)
 		struct v32_line_startup lost = startup;
 		enum v32_line_startup_result result =
 			V32_LINE_STARTUP_OK;
+		uint32_t held = lost.state_samples;
 		int16_t transmit = 1;
 		bool lost_complete = false;
 
-		for (size_t count = 0;
-		     count < TEST_TRANSITION_LIMIT &&
-		     result == V32_LINE_STARTUP_OK;
-		     ++count)
+		/* A turnaround carrier that never returns is given up when
+		 * its second reversal could no longer be used, not before. */
+		while (result == V32_LINE_STARTUP_OK &&
+		       held <= V32_REVERSAL_WAIT_SAMPLES) {
 			result = v32_line_startup_process(
 				&lost, 0, &transmit, &lost_complete);
+			held++;
+		}
 		CHECK(result == V32_LINE_STARTUP_PROTOCOL_ERROR &&
+			      held == V32_REVERSAL_WAIT_SAMPLES &&
 			      lost.state == V32_LINE_STARTUP_FAILED &&
 			      transmit == 0 && !lost_complete,
-		      "caller did not fail closed on turnaround-carrier loss");
+		      "caller held a lost turnaround carrier for %u samples",
+		      held);
 	}
 	for (size_t count = 0; count < 400; ++count) {
 		int16_t transmit;
@@ -696,6 +706,111 @@ static bool run_paired_retrain_exchange(enum test_codec codec)
 	return drive_paired_line_exchange(&caller, &answerer, codec, 0);
 }
 
+/* One direction of a long circuit. */
+struct test_delay_line {
+	int16_t samples[TEST_LONG_ONE_WAY_SAMPLES];
+	size_t cursor;
+};
+
+static int16_t delay_line_exchange(
+	struct test_delay_line *line, int16_t sample)
+{
+	int16_t delayed = line->samples[line->cursor];
+
+	line->samples[line->cursor] = sample;
+	line->cursor = (line->cursor + 1u) % ARRAY_LENGTH(line->samples);
+	return delayed;
+}
+
+/* Both stations over a long circuit. The caller hears nothing for
+ * dropout_samples, starting TEST_DROPOUT_START_SAMPLES after it reversed its
+ * carrier: the answerer goes on sending AC, the line does not deliver it. */
+static bool run_paired_long_circuit(
+	enum test_codec codec, size_t dropout_samples, uint32_t *round_trip)
+{
+	static struct test_delay_line to_caller, to_answerer;
+	struct v32_line_startup caller;
+	struct v32_answerer_line_startup answerer;
+	int16_t caller_transmit = 0;
+	int16_t answerer_transmit = 0;
+	size_t reversed_samples = 0;
+	size_t lost_samples = 0;
+	bool caller_complete = false;
+	bool answerer_complete = false;
+
+	memset(&to_caller, 0, sizeof(to_caller));
+	memset(&to_answerer, 0, sizeof(to_answerer));
+	CHECK(v32_line_startup_init(&caller, TEST_AMPLITUDE) ==
+		      V32_LINE_STARTUP_OK &&
+		      v32_answerer_line_startup_init(
+			      &answerer, TEST_AMPLITUDE) ==
+		      V32_LINE_STARTUP_OK,
+	      "long-circuit fixture did not initialize");
+	for (size_t count = 0;
+	     count < TEST_LONG_EXCHANGE_LIMIT && !answerer_complete;
+	     ++count) {
+		int16_t heard = delay_line_exchange(
+			&to_caller, codec_round_trip(answerer_transmit, codec));
+		int16_t far = delay_line_exchange(
+			&to_answerer, codec_round_trip(caller_transmit, codec));
+
+		if (caller.state ==
+		    V32_LINE_SEND_REVERSED_CALLING_CARRIER) {
+			if (reversed_samples >= TEST_DROPOUT_START_SAMPLES &&
+			    lost_samples < dropout_samples) {
+				heard = 0;
+				lost_samples++;
+			}
+			reversed_samples++;
+		}
+		CHECK(v32_line_startup_process(
+			      &caller, heard, &caller_transmit,
+			      &caller_complete) == V32_LINE_STARTUP_OK &&
+		      v32_answerer_line_startup_process(
+			      &answerer, far, &answerer_transmit,
+			      &answerer_complete) == V32_LINE_STARTUP_OK,
+		      "long circuit failed in caller state %s after %zu lost samples",
+		      v32_line_startup_state_name(caller.state), lost_samples);
+	}
+	CHECK(caller_complete && answerer_complete &&
+		      lost_samples == dropout_samples &&
+		      !answerer.caller_reversed_early,
+	      "long circuit did not complete the two-reversal exchange");
+	*round_trip = v32_line_startup_round_trip_samples(&caller);
+	return true;
+}
+
+/* The answerer's AC dropped out for a tenth of a second just after the
+ * caller's reversal on a recorded call; the second reversal was still on
+ * its way. The exchange and its NT must come out as on a clean circuit. */
+static bool test_turnaround_dropout(void)
+{
+	for (enum test_codec codec = TEST_CODEC_LINEAR;
+	     codec <= TEST_CODEC_PCMA; ++codec) {
+		struct v32_line_timing timing;
+		uint32_t clean = 0;
+		uint32_t disturbed = 0;
+		uint32_t expected = 2 * TEST_LONG_ONE_WAY_SAMPLES +
+			2 * V32_REVERSAL_RESPONSE_SAMPLES;
+
+		CHECK(run_paired_long_circuit(codec, 0, &clean) &&
+		      clean + 2 * V32_REVERSAL_RESPONSE_TOLERANCE_SAMPLES >=
+			      expected &&
+		      clean <= expected +
+			      2 * V32_REVERSAL_RESPONSE_TOLERANCE_SAMPLES,
+		      "long circuit measured %u samples for %u, codec %d",
+		      clean, expected, codec);
+		CHECK(run_paired_long_circuit(
+			      codec, TEST_DROPOUT_SAMPLES, &disturbed) &&
+		      disturbed == clean,
+		      "dropout changed NT from %u to %u samples, codec %d",
+		      clean, disturbed, codec);
+		CHECK(v32_line_timing_from_samples(disturbed, true, &timing),
+		      "long-circuit NT of %u samples was not usable", disturbed);
+	}
+	return true;
+}
+
 static bool test_generated_answerer_exchange(void)
 {
 	for (enum test_codec codec = TEST_CODEC_LINEAR;
@@ -913,6 +1028,7 @@ int main(void)
 		{ "answerer wire reversal timing", test_answerer_wire_timing },
 		{ "generated exchange", test_generated_exchange },
 		{ "generated answerer exchange", test_generated_answerer_exchange },
+		{ "turnaround dropout on a long circuit", test_turnaround_dropout },
 		{ "resume after answer tone", test_resume_after_answer_tone },
 		{ "early answer loss recovery", test_early_answer_loss_recovery },
 		{ "transactional validation", test_validation_is_transactional },

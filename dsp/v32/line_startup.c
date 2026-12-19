@@ -17,7 +17,20 @@ enum {
 		(2 * V32_CARRIER_SYMBOL_RATE),
 	V32_REVERSAL_COMMAND_SAMPLES =
 		V32_REVERSAL_RESPONSE_SAMPLES - V32_CARRIER_GROUP_DELAY_SAMPLES,
+	/* The longest NT v32_line_timing_from_samples() accepts. */
+	V32_MAXIMUM_NT_SAMPLES =
+		(V32_CARRIER_SAMPLE_RATE *
+			 (V32_ECHO_MAX_ROUND_TRIP_SYMBOLS +
+			  2 * V32_REVERSAL_RESPONSE_SYMBOLS +
+			  V32_ECHO_WINDOW_SYMBOLS / 2) +
+		 V32_CARRIER_SYMBOL_RATE - 1) /
+		V32_CARRIER_SYMBOL_RATE,
 };
+
+/* A reversal is reported at most two detector windows after the line. */
+_Static_assert(V32_REVERSAL_WAIT_SAMPLES >=
+		       V32_MAXIMUM_NT_SAMPLES + 2 * SINGLE_TONE_WINDOW_SAMPLES,
+	       "the reversal wait must cover the longest usable NT");
 
 /* The alternating answerer states divide their energy between the 600 and
  * 3000 Hz projections. Either projection may carry only half of the line
@@ -155,7 +168,11 @@ static bool selected_turnaround_is_valid(
 
 	if (!required)
 		return startup->selected_turnaround_tone_hz == 0;
-	if (selected == NULL || !selected->tone_present)
+	/* The selected tone may drop out and return while the caller holds
+	 * its reversed carrier; the other one stays unused throughout. */
+	if (selected == NULL ||
+	    (!selected->tone_present &&
+	     startup->state != V32_LINE_SEND_REVERSED_CALLING_CARRIER))
 		return false;
 	return selected == &startup->low_turnaround_tone ?
 		       !startup->high_turnaround_tone.tone_present :
@@ -213,7 +230,10 @@ bool v32_line_startup_is_valid(
 		     V32_LINE_DELAY_CALLING_CARRIER_REVERSAL &&
 	     (startup->state_samples == 0 ||
 	      startup->state_samples >=
-		      V32_REVERSAL_COMMAND_SAMPLES)))
+		      V32_REVERSAL_COMMAND_SAMPLES)) ||
+	    (startup->state ==
+		     V32_LINE_SEND_REVERSED_CALLING_CARRIER &&
+	     startup->state_samples >= V32_REVERSAL_WAIT_SAMPLES))
 		return false;
 	turnaround_selected =
 		startup->state ==
@@ -793,9 +813,10 @@ v32_line_startup_process(
 			    turnaround_detector, receive_sample,
 			    &turnaround_event) != SINGLE_TONE_OK)
 			return V32_LINE_STARTUP_INVALID_ARGUMENT;
-		if (turnaround_event.kind == SINGLE_TONE_ENDED)
-			return fail_startup(
-				&next, startup, transmit_sample, complete);
+		/* The answerer holds AC until this carrier drops (V.32 5.4.2),
+		 * so a gap in it is the line's, not the end of the exchange.
+		 * Keep the carrier and the NT clock; the detector locks to the
+		 * tone again when it returns. */
 		advance_state_clock(&next);
 		if (turnaround_event.kind ==
 		    SINGLE_TONE_PHASE_REVERSED) {
@@ -817,6 +838,10 @@ v32_line_startup_process(
 				return V32_LINE_STARTUP_INVALID_ARGUMENT;
 			enter_state(
 				&next, V32_LINE_STARTUP_COMPLETE);
+		} else if (next.state_samples ==
+			   V32_REVERSAL_WAIT_SAMPLES) {
+			return fail_startup(
+				&next, startup, transmit_sample, complete);
 		}
 		break;
 	case V32_LINE_STARTUP_COMPLETE:

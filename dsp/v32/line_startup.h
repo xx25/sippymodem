@@ -30,6 +30,11 @@ enum {
 		(SINGLE_TONE_SAMPLE_RATE * 2 +
 		 V32_STARTUP_SYMBOL_RATE - 1) /
 		V32_STARTUP_SYMBOL_RATE,
+	/* The caller holds its reversed carrier this long for the answerer's
+	 * second reversal: the longest NT the far-echo window can use, and
+	 * the detector's delay after it. */
+	V32_REVERSAL_WAIT_SAMPLES =
+		SINGLE_TONE_SAMPLE_RATE * 21 / 10,
 	/* The V.25 answer sequence used by the interoperable answer path. */
 	V32_ANSWERER_TONE_SAMPLES =
 		SINGLE_TONE_SAMPLE_RATE * 33 / 10,
