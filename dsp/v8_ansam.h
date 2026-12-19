@@ -67,8 +67,11 @@ struct v8_ansam_dft {
 	uint16_t phase;
 	uint32_t real_accumulator;
 	uint32_t imaginary_accumulator;
+	uint32_t level_accumulator;
 	/* The last whole envelope cycles, each on its own, newest first. */
 	int32_t cycle[V8_ANSAM_MODULATION_CYCLES][2];
+	/* The tone's average level over each of those cycles. */
+	uint32_t level[V8_ANSAM_MODULATION_CYCLES];
 	uint16_t cycles;
 };
 

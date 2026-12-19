@@ -309,9 +309,13 @@ static void accumulate_modulation(
 		if (dft->phase < V8_ANSAM_DFT_PHASE_STEP) {
 			memmove(dft->cycle[1], dft->cycle[0],
 				sizeof(dft->cycle) - sizeof(dft->cycle[0]));
+			memmove(&dft->level[1], &dft->level[0],
+				sizeof(dft->level) - sizeof(dft->level[0]));
 			dft->cycle[0][0] = wrap_s32_from_u32(dft->real_accumulator);
 			dft->cycle[0][1] = wrap_s32_from_u32(dft->imaginary_accumulator);
+			dft->level[0] = dft->level_accumulator;
 			dft->real_accumulator = dft->imaginary_accumulator = 0;
+			dft->level_accumulator = 0;
 			if (dft->cycles != UINT16_MAX)
 				dft->cycles++;
 		}
@@ -324,6 +328,7 @@ static void accumulate_modulation(
 		dft->imaginary_accumulator +=
 			(uint32_t)arithmetic_shift_right_u32(
 			(uint32_t)((int32_t)quadrature * magnitude), 6);
+		dft->level_accumulator += (uint32_t)magnitude;
 	}
 }
 
@@ -333,14 +338,41 @@ static void accumulate_modulation(
 static uint16_t modulation_energy(const struct v8_ansam_dft *dft)
 {
 	uint32_t sum[2] = { 0, 0 };
+	uint32_t least = dft->level[0], most = dft->level[0];
+	int64_t level = dft->level[0];
 
 	if (dft->cycles < V8_ANSAM_MODULATION_CYCLES)
+		return 0;
+	/* ANSam swings about one level, so its whole cycles average alike: the
+	 * least has been 0.94 of the greatest on calls. A plain tone coming back
+	 * from a dropout climbs, and a slope has energy at the envelope frequency
+	 * in every cycle it lasts: there the least has been 0.37. Half is the
+	 * line between them: a 30 ms dropout takes up to 45% off one cycle of
+	 * a genuine ANSam, and a tighter test kept ANSam on such a line from
+	 * being found before the answer-tone timer gave the call to V.32. */
+	for (unsigned k = 1; k < V8_ANSAM_MODULATION_CYCLES; ++k) {
+		if (dft->level[k] < least)
+			least = dft->level[k];
+		if (dft->level[k] > most)
+			most = dft->level[k];
+		level += dft->level[k];
+	}
+	if (least < most - most / 2)
 		return 0;
 	for (unsigned k = 0; k < V8_ANSAM_MODULATION_CYCLES; ++k)
 		for (unsigned part = 0; part < 2; ++part)
 			sum[part] += (uint32_t)dft->cycle[k][part];
 	const int64_t total[2] = { wrap_s32_from_u32(sum[0]), wrap_s32_from_u32(sum[1]) };
 	const int64_t power = total[0] * total[0] + total[1] * total[1];
+	/* The envelope is a fifth of the tone's level (V.8 7.2): take half that
+	 * or more, by this tone's own level and not by the gain it was given.
+	 * ANSam has measured 0.17 to 0.21 of it on calls, the gentle climb of a
+	 * plain tone under a gain frozen in a dropout 0.05. The accumulators
+	 * hold half the envelope's amplitude, scaled by 256. */
+	const int64_t tenth = level * 64 / 5;
+
+	if (power < tenth * tenth)
+		return 0;
 
 	for (unsigned k = 0; k < V8_ANSAM_MODULATION_CYCLES; ++k) {
 		int64_t along = dft->cycle[k][0] * total[0] + dft->cycle[k][1] * total[1];

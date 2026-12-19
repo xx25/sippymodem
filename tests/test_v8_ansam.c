@@ -560,6 +560,61 @@ static bool test_dropouts_are_not_an_envelope(void)
 	return true;
 }
 
+/* A line that loses the answer tone and lets it climb back gives a plain tone
+ * a slope, and a slope has energy at the envelope frequency in every cycle it
+ * lasts. A gain frozen while the tone was low makes any slope look large.
+ * Modelled on a V.25 answer tone recorded through such a line; ANSam through
+ * the same losses must still be found once they have passed. */
+static bool test_recovery_is_not_an_envelope(void)
+{
+	static const unsigned climbs_ms[] = { 70, 130, 200, 270, 330, 400, 530 };
+	static const double floors[] = { 0.1, 0.3, 0.6, 0.8 };
+
+	for (unsigned modulated = 0; modulated < 2; ++modulated)
+		for (unsigned low_start = 0; low_start < 2; ++low_start)
+			for (size_t climb = 0; climb < ARRAY_LENGTH(climbs_ms); ++climb)
+				for (size_t floor = 0; floor < ARRAY_LENGTH(floors); ++floor)
+					for (unsigned at_ms = 500; at_ms < 570; at_ms += 11) {
+						struct v8_ansam_detector detector;
+						struct v8_line_conditioner line;
+						size_t detection = 0;
+
+						CHECK(v8_ansam_detector_init(&detector) == V8_ANSAM_OK &&
+						      v8_line_conditioner_init(&line, V8_CALLING_STATION) ==
+							      V8_LINE_CONDITIONER_OK, "recovery fixture");
+						for (size_t n = 0; n < 5u * V8_ANSAM_SAMPLE_RATE / 2u && detection == 0; ++n) {
+							double time = (double)n / V8_ANSAM_SAMPLE_RATE;
+							double ms = time * 1000.;
+							double envelope = 1.0 + (modulated ? 0.2 : 0.0) *
+								cos(TEST_TWO_PI * 15.0 * time);
+							int reversal = (n / V8_ANSAM_REVERSAL_SAMPLES) % 2 ? -1 : 1;
+							int16_t sample;
+							bool detected;
+
+							/* The tone starts low: the gain settles too high. */
+							if (low_start && ms < 250.)
+								envelope *= 0.15;
+							if (ms >= at_ms && ms < at_ms + 60.)
+								envelope *= floors[floor];
+							else if (ms >= at_ms + 60. && ms < at_ms + 60. + climbs_ms[climb])
+								envelope *= floors[floor] + (1.0 - floors[floor]) *
+									(ms - at_ms - 60.) / climbs_ms[climb];
+							sample = codec_round_trip((int16_t)lround(4600. * envelope *
+								reversal * sin(TEST_TWO_PI * 2100.0 * time)), TEST_PCMA);
+							CHECK(v8_ansam_detect(&detector, &line, &sample, 1, &detected) ==
+								      V8_ANSAM_OK, "recovery detection failed");
+							if (detected)
+								detection = n + 1;
+						}
+						CHECK(modulated ? detection != 0 : detection == 0,
+						      "%s%s falling to %.1f at %u ms and climbing %u ms: detection at %zu",
+						      modulated ? "ANSam" : "plain tone",
+						      low_start ? " from a low start" : "", floors[floor],
+						      at_ms, climbs_ms[climb], detection);
+					}
+	return true;
+}
+
 /* Quick Connect needs ANSam that lasts: a second of it, unbroken, and still
  * modulated at the end. */
 static bool test_continued_ansam(void)
@@ -856,6 +911,7 @@ int main(void)
 		{ "gain stability", test_gain_stability },
 		{ "interrupted carrier", test_interrupted_carrier },
 		{ "dropouts are not an envelope", test_dropouts_are_not_an_envelope },
+		{ "a recovering tone is not an envelope", test_recovery_is_not_an_envelope },
 		{ "continued ANSam", test_continued_ansam },
 		{ "block validation", test_block_validation },
 		{ "filter recurrence", test_filter_recurrence },
