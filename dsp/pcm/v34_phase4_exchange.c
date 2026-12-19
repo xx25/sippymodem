@@ -856,6 +856,36 @@ static enum v34_phase4_exchange_result accept_mp_record(
 	return continue_mp_receiver(exchange);
 }
 
+/* Finish the data start-up in this sample, without the bounded calibration:
+ * the peer's B1 follows its E at once. */
+static enum v34_phase4_exchange_result prepare_data_startup_now(
+	struct v34_phase4_exchange *exchange)
+{
+	struct v34_data_startup_preparation preparation;
+	struct v34_data_startup startup;
+	struct v34_data_mode mode;
+	enum v34_data_startup_result prepared;
+	enum v34_phase4_exchange_result result = select_data_mode(exchange, &mode);
+
+	if (result != V34_PHASE4_EXCHANGE_OK)
+		return latch_failure(exchange, result);
+	result = startup_result(v34_data_startup_begin_preparation(&preparation, &mode,
+		&exchange->transmit.training.line.profile, peer_transmit_profile(exchange),
+		exchange->transmit.training.line.carrier.channel.sample_rate));
+	if (result != V34_PHASE4_EXCHANGE_OK)
+		return latch_failure(exchange, result);
+	do {
+		prepared = v34_data_startup_step_preparation(&preparation, UINT32_MAX, &startup);
+	} while (prepared == V34_DATA_STARTUP_IN_PROGRESS);
+	if (prepared != V34_DATA_STARTUP_OK)
+		return latch_failure(exchange, startup_result(prepared));
+	exchange->data_startup = startup;
+	exchange->data_preparation_active = false;
+	exchange->data_preparation_required = false;
+	exchange->data_startup_prepared = true;
+	return V34_PHASE4_EXCHANGE_OK;
+}
+
 static enum v34_phase4_exchange_result start_receive_data(
 	struct v34_phase4_exchange *exchange, uint32_t *events)
 {
@@ -863,8 +893,20 @@ static enum v34_phase4_exchange_result start_receive_data(
 		&exchange->data_startup.receive;
 	enum v34_phase34_receiver_result result;
 
-	if (!exchange->data_startup_prepared)
-		return V34_PHASE4_EXCHANGE_SEQUENCE_MISMATCH;
+	if (!exchange->data_startup_prepared) {
+		enum v34_phase4_exchange_result prepared;
+
+		/* E should follow our MP-prime (11.4.1.2.3), which is held back
+		 * until the mapping is calibrated. Some answerers send E after
+		 * their first MP-prime all the same; one did so 200 ms after its
+		 * first MP, against about 240 ms of calibration. Its MP is known
+		 * by then, so finish preparing instead of failing the start-up. */
+		if (!exchange->peer_mp_received)
+			return V34_PHASE4_EXCHANGE_SEQUENCE_MISMATCH;
+		prepared = prepare_data_startup_now(exchange);
+		if (prepared != V34_PHASE4_EXCHANGE_OK)
+			return prepared;
+	}
 	result = v34_phase34_receiver_start_data(
 			&exchange->receive, &configuration->normalizer,
 			&configuration->geometry,

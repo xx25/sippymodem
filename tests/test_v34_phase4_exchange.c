@@ -986,6 +986,62 @@ static bool test_incremental_exchange(void)
 	return true;
 }
 
+/* An answerer that sends E after its first MP-prime, without waiting for the
+ * caller's (seen on a real line), reaches a caller whose bounded calibration
+ * is still running. The caller finishes preparing at that E and both ends
+ * reach data. */
+static bool test_peer_e_before_local_preparation(void)
+{
+	struct endpoint caller, answerer;
+	int16_t caller_receive = 0, answerer_receive = 0;
+	uint32_t caller_seen = 0, answerer_seen = 0;
+	bool early_e = false;
+
+	CHECK(endpoint_init(&caller, V34_CALLING_STATION) &&
+	      endpoint_init(&answerer, V34_ANSWERING_STATION),
+	      "early-E endpoints did not initialize");
+	caller.incremental_preparation = true;
+	caller.remote_data = &answerer.phase4.transmit.data;
+	answerer.remote_data = &caller.phase4.transmit.data;
+	for (size_t index = 0; index < SAMPLE_LIMIT; ++index) {
+		int16_t caller_transmit, answerer_transmit;
+		uint32_t caller_events, answerer_events;
+		bool caller_preparing = caller.phase4_active &&
+			!caller.phase4.data_startup_prepared;
+
+		CHECK(endpoint_sample(&caller, caller_receive, &caller_transmit, &caller_events) &&
+		      endpoint_sample(&answerer, answerer_receive, &answerer_transmit,
+			      &answerer_events),
+		      "early-E exchange stopped at sample %zu", index);
+		CHECK(add_events(caller_events, &caller_seen) &&
+		      add_events(answerer_events, &answerer_seen),
+		      "early-E exchange repeated an event at sample %zu", index);
+		/* The impatient answerer: its own MP-prime is all it waits for. */
+		if (answerer.phase4_active && answerer.phase4.transmit_mp_prime_started)
+			answerer.phase4.peer_mp_prime_received = true;
+		if ((caller_events & V34_PHASE4_EXCHANGE_EVENT_PEER_E_RECEIVED) != 0) {
+			early_e = caller_preparing;
+			CHECK(caller.phase4.data_startup_prepared &&
+			      !caller.phase4.data_preparation_active &&
+			      !v34_phase4_exchange_needs_data_preparation(&caller.phase4),
+			      "the caller was not prepared at the early E");
+		}
+		caller_receive = answerer_transmit;
+		answerer_receive = caller_transmit;
+		if (caller.phase4_active && answerer.phase4_active &&
+		    v34_phase4_exchange_is_online(&caller.phase4) &&
+		    v34_phase4_exchange_is_online(&answerer.phase4) &&
+		    caller.mapping_frames_received >= 4u &&
+		    answerer.mapping_frames_received >= 4u) {
+			CHECK(early_e, "E did not arrive while the caller was calibrating");
+			return true;
+		}
+	}
+	CHECK(false, "early-E exchange did not reach reciprocal data: events=0x%x/0x%x frames=%u/%u",
+	      caller_seen, answerer_seen, caller.mapping_frames_received,
+	      answerer.mapping_frames_received);
+}
+
 static bool test_generated_online_exchange(void)
 {
 	const uint32_t common_events =
@@ -1681,6 +1737,7 @@ int main(void)
 		{ "answerer finds MP after a damaged TRN",
 		  test_answerer_finds_mp_after_damaged_trn },
 		{ "incremental exchange with synchronous peers", test_incremental_exchange },
+		{ "peer E before local preparation", test_peer_e_before_local_preparation },
 		{ "online rate renegotiation in either direction",
 		  test_online_rate_renegotiation },
 		{ "unconfirmed control frames retain data", test_control_frame_deferral },
