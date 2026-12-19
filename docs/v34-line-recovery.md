@@ -175,6 +175,34 @@ after it are delivered as marks. Seen on every call to one such modem from
 London in December 2026; before the exception each of those calls spent a
 whole training on it, and the peer sometimes hung up instead.
 
+## The echo model on a long round trip
+
+The guard and the timeline repair work from the echo model, and the receive
+rate depends on it too: an echo that is not cancelled stays in the received
+signal at its own level. The model's delay scan starts at the front of the
+transmit history and reaches 700 ms. A far echo comes back one round trip
+after we sent it, so on a longer line it was never found. Two calls to North
+America on 2026-12-19, round trips 717 and 746 ms with the echo 22 dB under
+the peer, received at 19 200 bit/s with `splice-watch state=no-echo`; the
+next two, with the scan reaching the measured round trip and 100 ms more,
+chose 28 800. The window itself is not moved out there beforehand: ranging is
+no proof of an echo, and a near echo keeps its coverage. The allowance is for
+a path that lengthens between ranging and training (29 ms on one of those
+calls). The 1500 ms of transmit history bound the reach.
+
+The scan looks for the return of our Phase 3 signal only: what we sent
+before it counts as silence. An echo cannot come back at a delay before that
+much of the signal has gone out, and what went out earlier can mislead. An
+answering modem holds Tone A to the end of Phase 2; on a round trip of more
+than half a second that tone is still coming back when Phase 3 begins, and a
+tone matches its own return at every delay the transmit history holds it at.
+Until this was excluded the answering side settled on the first such delay,
+some 515 ms out whatever the true one, and never found the return of its
+training signal (call test, returns at 600, 675 and 746 ms).
+
+In `v34-rx-select` a `metric` near 90 with `rtd_ms` above 600 says the far
+echo is being cancelled; near 900 it is not.
+
 ## Open points
 
 - A timing loop frozen by the quality supervisor stays frozen through a
@@ -187,6 +215,9 @@ whole training on it, and the peer sometimes hung up instead.
   81-sample cut; the whole modem did after 170.
 - Whether hardware modems answer the resync in the field was known from one
   USR Courier call when this was written.
+- A far echo beyond 700 ms has been seen cancelled on real calls only as the
+  calling station; the answering station's case is covered by the call test
+  alone.
 
 The bench that exercises all of this is described under
 [Splice bench](testing.md#splice-bench).

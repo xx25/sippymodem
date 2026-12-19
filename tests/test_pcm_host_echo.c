@@ -422,6 +422,236 @@ static bool test_long_delay_cancellation(void)
 	return true;
 }
 
+static int16_t far_echo_sample(size_t index, size_t delay)
+{
+	return index >= delay ?
+		scale_q15(transmit_sample(index - delay), 11000) : 0;
+}
+
+/* A far return 746 ms out with the window seeded at the front of the history,
+ * as a V.34 call has it: out of reach until the measured round trip and an
+ * allowance are named, and then acquired without the window having been
+ * moved there first. */
+static bool test_far_return_cover(void)
+{
+	enum {
+		FAR_RETURN_DELAY = 5968,
+		FAR_FILTER_DELAY =
+			FAR_RETURN_DELAY - PCM_HOST_ECHO_FILTER_PRE_SAMPLES,
+		NAMED_DELAY = FAR_RETURN_DELAY + 800,
+	};
+	struct pcm_host_echo saved;
+
+	for (unsigned named = 0; named < 2; ++named) {
+		struct pcm_host_echo echo;
+		uint64_t echo_energy = 0;
+		uint64_t residual_energy = 0;
+
+		CHECK(pcm_host_echo_init(&echo) == PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_seed_window_delay(&echo, 1u) ==
+			      PCM_HOST_ECHO_OK,
+		      "far-return owner did not initialize");
+		if (named)
+			CHECK(pcm_host_echo_cover_return_delay(
+				      &echo, NAMED_DELAY) == PCM_HOST_ECHO_OK &&
+			      pcm_host_echo_window_delay_samples(&echo) == 1u &&
+			      echo.reference.scan_count +
+				      echo.reference.scan_pre_samples ==
+				      NAMED_DELAY,
+			      "cover moved the window or missed the reach: "
+			      "window=%u reach=%u",
+			      pcm_host_echo_window_delay_samples(&echo),
+			      echo.reference.scan_count +
+				      echo.reference.scan_pre_samples);
+		for (size_t index = 0; index < TRAIN_SAMPLES; ++index) {
+			int16_t cleaned;
+
+			CHECK(echo_step(&echo, PCM_HOST_ECHO_TRAIN, index,
+				      far_echo_sample(index, FAR_RETURN_DELAY),
+				      &cleaned),
+			      "far-return training failed at sample %zu", index);
+		}
+		if (!named) {
+			CHECK(!pcm_host_echo_is_ready(&echo),
+			      "a return beyond the scan qualified a model at %u",
+			      pcm_host_echo_window_delay_samples(&echo));
+			continue;
+		}
+		CHECK(pcm_host_echo_is_ready(&echo) &&
+		      !pcm_host_echo_has_weak_margin(&echo) &&
+		      echo.delay_acquired &&
+		      pcm_host_echo_window_delay_samples(&echo) ==
+			      FAR_FILTER_DELAY,
+		      "covered far return was not acquired: ready=%d delay=%u",
+		      pcm_host_echo_is_ready(&echo),
+		      pcm_host_echo_window_delay_samples(&echo));
+		for (size_t index = TRAIN_SAMPLES;
+		     index < TRAIN_SAMPLES + VERIFY_SAMPLES; ++index) {
+			int16_t remote = remote_sample(index);
+			int16_t returned = far_echo_sample(index, FAR_RETURN_DELAY);
+			int16_t cleaned;
+
+			CHECK(echo_step(&echo, PCM_HOST_ECHO_FILTER, index,
+				      add_s16((int32_t)remote + returned),
+				      &cleaned),
+			      "far-return filtering failed at sample %zu", index);
+			echo_energy = energy_add(echo_energy, returned);
+			residual_energy = energy_add(
+				residual_energy, (int32_t)cleaned - remote);
+		}
+		CHECK(residual_energy * 100u < echo_energy,
+		      "far echo suppression too small: residual=%" PRIu64
+		      " source=%" PRIu64, residual_energy, echo_energy);
+		/* A model that has begun to train keeps its scan. */
+		saved = echo;
+		CHECK(pcm_host_echo_cover_return_delay(&echo, 0) ==
+			      PCM_HOST_ECHO_INVALID_STATE &&
+		      memcmp(&echo, &saved, sizeof(saved)) == 0,
+		      "trained owner accepted a new reach");
+	}
+	{
+		struct pcm_host_echo echo;
+		struct pcm_host_echo near;
+
+		/* A near return on a line that long keeps its direct coverage,
+		 * and qualifies as it does with no delay named. */
+		CHECK(pcm_host_echo_cover_return_delay(NULL, NAMED_DELAY) ==
+			      PCM_HOST_ECHO_INVALID_STATE,
+		      "missing owner accepted a reach");
+		CHECK(pcm_host_echo_init(&echo) == PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_seed_window_delay(&echo, 1u) ==
+			      PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_init(&near) == PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_seed_window_delay(&near, 1u) ==
+			      PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_cover_return_delay(&echo, NAMED_DELAY) ==
+			      PCM_HOST_ECHO_OK,
+		      "near-return owners did not initialize");
+		for (size_t index = 0; index < TRAIN_SAMPLES; ++index) {
+			int16_t cleaned;
+			int16_t received = far_echo_sample(index, 32);
+
+			CHECK(echo_step(&echo, PCM_HOST_ECHO_TRAIN, index,
+				      received, &cleaned) &&
+			      echo_step(&near, PCM_HOST_ECHO_TRAIN, index,
+				      received, &cleaned),
+			      "near-return training failed at sample %zu", index);
+			CHECK(pcm_host_echo_is_ready(&echo) ==
+				      pcm_host_echo_is_ready(&near) &&
+			      pcm_host_echo_window_delay_samples(&echo) ==
+				      pcm_host_echo_window_delay_samples(&near),
+			      "a named far delay changed near acquisition at "
+			      "sample %zu", index);
+		}
+		CHECK(pcm_host_echo_is_ready(&echo) &&
+		      pcm_host_echo_window_delay_samples(&echo) == 1u,
+		      "near return lost its window: ready=%d delay=%u",
+		      pcm_host_echo_is_ready(&echo),
+		      pcm_host_echo_window_delay_samples(&echo));
+		/* A delay within the ordinary reach puts the scan back. */
+		CHECK(pcm_host_echo_init(&echo) == PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_seed_window_delay(&echo, 1u) ==
+			      PCM_HOST_ECHO_OK,
+		      "reach owner did not initialize");
+		saved = echo;
+		CHECK(pcm_host_echo_cover_return_delay(&echo, NAMED_DELAY) ==
+			      PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_cover_return_delay(&echo, 4000u) ==
+			      PCM_HOST_ECHO_OK &&
+		      memcmp(&echo, &saved, sizeof(saved)) == 0,
+		      "a shorter second ranging kept the first one's reach");
+		/* And a longer one replaces a shorter. The ordinary reach ends
+		 * at exactly 700 ms: one sample more is the first to move it. */
+		CHECK(pcm_host_echo_cover_return_delay(&echo,
+			      PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES) ==
+			      PCM_HOST_ECHO_OK &&
+		      memcmp(&echo, &saved, sizeof(saved)) == 0 &&
+		      pcm_host_echo_cover_return_delay(&echo,
+			      PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES + 1u) ==
+			      PCM_HOST_ECHO_OK &&
+		      echo.reference.scan_count + echo.reference.scan_pre_samples ==
+			      PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES + 1u &&
+		      pcm_host_echo_cover_return_delay(&echo, NAMED_DELAY) ==
+			      PCM_HOST_ECHO_OK &&
+		      echo.reference.scan_count + echo.reference.scan_pre_samples ==
+			      NAMED_DELAY,
+		      "a longer second ranging did not replace the reach: %u",
+		      echo.reference.scan_count + echo.reference.scan_pre_samples);
+	}
+	return true;
+}
+
+/* An answering V.34 modem on a long line: the tone it held to the end of
+ * Phase 2 is still coming back, one round trip later, when its training
+ * signal and the model's training begin. A tone matches its own return at
+ * every delay the history holds it at; told where the signal begins, the
+ * scan waits for the return of that. */
+static bool test_held_tone_return(void)
+{
+	enum {
+		FAR_RETURN_DELAY = 5968,
+		TONE_SAMPLES = 9000,
+		NAMED_DELAY = FAR_RETURN_DELAY + 800,
+		SIGNAL_SAMPLES = 20000,
+	};
+	/* 2400 Hz at 8 kHz repeats every ten samples. */
+	static const int16_t tone[10] = {
+		0, 7608, -4702, -4702, 7608, 0, -7608, 4702, 4702, -7608,
+	};
+
+	/* Unmarked, this plain tone alone does not mislead the model here; the
+	 * modem's own, with the frame that follows it on the same carrier, does:
+	 * see the answering-station calls in test_v34_call. This case holds the
+	 * marked path to finding the return through the tone's. */
+	for (unsigned marked = 1; marked < 2; ++marked) {
+		struct pcm_host_echo echo;
+		uint32_t window;
+		bool covered;
+
+		CHECK(pcm_host_echo_init(&echo) == PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_seed_window_delay(&echo, 1u) ==
+			      PCM_HOST_ECHO_OK &&
+		      pcm_host_echo_cover_return_delay(&echo, NAMED_DELAY) ==
+			      PCM_HOST_ECHO_OK &&
+		      !pcm_host_echo_signal_is_marked(&echo),
+		      "held-tone owner did not initialize");
+		for (size_t index = 0; index < TONE_SAMPLES + SIGNAL_SAMPLES; ++index) {
+			size_t then = index - FAR_RETURN_DELAY;
+			int16_t sent = index < TONE_SAMPLES ? tone[index % 10] :
+				transmit_sample(index);
+			int16_t returned = index < FAR_RETURN_DELAY ? 0 :
+				scale_q15(then < TONE_SAMPLES ? tone[then % 10] :
+					transmit_sample(then), 11000);
+			enum pcm_host_echo_mode mode = index < TONE_SAMPLES ?
+				PCM_HOST_ECHO_BYPASS : PCM_HOST_ECHO_TRAIN;
+			int16_t cleaned;
+
+			if (index == TONE_SAMPLES && marked)
+				CHECK(pcm_host_echo_mark_signal(&echo) ==
+					      PCM_HOST_ECHO_OK &&
+				      pcm_host_echo_signal_is_marked(&echo),
+				      "signal was not marked");
+			CHECK(pcm_host_echo_predict(&echo, mode, returned,
+				      &cleaned) == PCM_HOST_ECHO_OK &&
+			      pcm_host_echo_advance_predicted(&echo, mode, returned,
+				      cleaned, sent) == PCM_HOST_ECHO_OK,
+			      "held-tone step failed at sample %zu", index);
+		}
+		window = pcm_host_echo_window_delay_samples(&echo);
+		covered = pcm_host_echo_is_ready(&echo) &&
+			window <= FAR_RETURN_DELAY &&
+			window + PCM_HOST_ECHO_FILTER_TAPS > FAR_RETURN_DELAY;
+		CHECK(covered && !pcm_host_echo_has_weak_margin(&echo),
+		      "the signal's return was not acquired behind a held "
+		      "tone: ready=%d window=%u",
+		      pcm_host_echo_is_ready(&echo), (unsigned)window);
+	}
+	CHECK(pcm_host_echo_mark_signal(NULL) == PCM_HOST_ECHO_INVALID_STATE &&
+	      !pcm_host_echo_signal_is_marked(NULL),
+	      "missing owner accepted a mark");
+	return true;
+}
+
 static bool test_near_window_seed(void)
 {
 	struct pcm_host_echo echo;
@@ -1563,7 +1793,8 @@ int main(void)
 	    !test_half_sample_prediction() ||
 	    !test_prediction_numeric_bounds() || !test_prediction_across_ring_boundary() ||
 	    !test_prediction_energy_saturation() ||
-	    !test_long_delay_cancellation() ||
+	    !test_long_delay_cancellation() || !test_far_return_cover() ||
+	    !test_held_tone_return() ||
 	    !test_near_window_seed() || !test_negligible_return_does_not_qualify() ||
 	    !test_runtime_model_confidence(false) ||
 	    !test_runtime_model_confidence(true) ||

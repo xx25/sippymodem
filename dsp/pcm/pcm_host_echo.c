@@ -167,6 +167,45 @@ enum pcm_host_echo_result pcm_host_echo_seed_window_delay(
 	return PCM_HOST_ECHO_OK;
 }
 
+enum pcm_host_echo_result pcm_host_echo_cover_return_delay(
+	struct pcm_host_echo *echo, uint32_t return_delay_samples)
+{
+	if (!header_is_valid(echo) || !training_is_pristine(echo))
+		return PCM_HOST_ECHO_INVALID_STATE;
+	/* The scan under way was laid out for the old reach and holds no
+	 * evidence yet: lay it out again from the same window. */
+	if (pcm_echo_reference_require_delay(
+		    &echo->reference, return_delay_samples) !=
+		    PCM_ECHO_REFERENCE_OK ||
+	    pcm_echo_reference_start_scan(&echo->reference,
+		    pcm_echo_reference_current_delay(&echo->reference),
+		    PCM_HOST_ECHO_FILTER_PRE_SAMPLES) != PCM_ECHO_REFERENCE_OK)
+		return PCM_HOST_ECHO_INVALID_STATE;
+	return PCM_HOST_ECHO_OK;
+}
+
+enum pcm_host_echo_result pcm_host_echo_mark_signal(struct pcm_host_echo *echo)
+{
+	if (!header_is_valid(echo))
+		return PCM_HOST_ECHO_INVALID_STATE;
+	if (pcm_echo_reference_mark_signal(&echo->reference) !=
+		    PCM_ECHO_REFERENCE_OK)
+		return PCM_HOST_ECHO_INVALID_STATE;
+	/* A scan laid out before the mark holds no evidence yet; one that
+	 * does, of a model already training, keeps what it has. */
+	if (training_is_pristine(echo) &&
+	    pcm_echo_reference_start_scan(&echo->reference,
+		    pcm_echo_reference_current_delay(&echo->reference),
+		    PCM_HOST_ECHO_FILTER_PRE_SAMPLES) != PCM_ECHO_REFERENCE_OK)
+		return PCM_HOST_ECHO_INVALID_STATE;
+	return PCM_HOST_ECHO_OK;
+}
+
+bool pcm_host_echo_signal_is_marked(const struct pcm_host_echo *echo)
+{
+	return header_is_valid(echo) && echo->reference.signal_marked;
+}
+
 enum pcm_host_echo_result pcm_host_echo_seed_phase2_delay(
 	struct pcm_host_echo *echo, uint32_t round_trip_delay_samples)
 {

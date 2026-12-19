@@ -9,12 +9,24 @@
 
 static bool scan_state_is_valid(const struct pcm_echo_reference *reference)
 {
+	if (reference->signal_samples > PCM_ECHO_REFERENCE_HISTORY_SAMPLES ||
+	    (!reference->signal_marked && reference->signal_samples != 0))
+		return false;
+	if (reference->scan_required_delay_samples != 0 &&
+	    (reference->scan_required_delay_samples <=
+		     PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES ||
+	     reference->scan_required_delay_samples >
+		     PCM_ECHO_REFERENCE_HISTORY_SAMPLES))
+		return false;
 	if (reference->scan_count == 0)
-		return reference->scan_current_index == 0 &&
+		return reference->scan_seed_live == 0 &&
+		       reference->scan_current_index == 0 &&
 		       reference->scan_pre_samples == 0 &&
 		       reference->scan_samples == 0 &&
 		       reference->scan_input_energy == 0 &&
 		       reference->scan_input_sum == 0;
+	if (reference->scan_seed_live > reference->scan_count)
+		return false;
 	if (reference->scan_count >
 		    PCM_ECHO_REFERENCE_SCAN_MAX_CANDIDATES ||
 	    reference->scan_current_index >= reference->scan_count ||
@@ -42,6 +54,19 @@ enum pcm_echo_reference_result pcm_echo_reference_push(
 	reference->samples[reference->write] = sample;
 	ring_history_advance(&reference->write, &reference->fill,
 		PCM_ECHO_REFERENCE_HISTORY_SAMPLES);
+	if (reference->signal_marked &&
+	    reference->signal_samples < PCM_ECHO_REFERENCE_HISTORY_SAMPLES)
+		reference->signal_samples++;
+	return PCM_ECHO_REFERENCE_OK;
+}
+
+enum pcm_echo_reference_result pcm_echo_reference_mark_signal(
+	struct pcm_echo_reference *reference)
+{
+	if (!pcm_echo_reference_is_valid(reference))
+		return PCM_ECHO_REFERENCE_INVALID_STATE;
+	reference->signal_marked = true;
+	reference->signal_samples = 0;
 	return PCM_ECHO_REFERENCE_OK;
 }
 
@@ -91,12 +116,26 @@ enum pcm_echo_reference_result pcm_echo_reference_window_index(
 	return PCM_ECHO_REFERENCE_OK;
 }
 
+enum pcm_echo_reference_result pcm_echo_reference_require_delay(
+	struct pcm_echo_reference *reference, uint32_t return_delay_samples)
+{
+	if (!pcm_echo_reference_is_valid(reference))
+		return PCM_ECHO_REFERENCE_INVALID_STATE;
+	if (return_delay_samples <= PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES)
+		return_delay_samples = 0;
+	else if (return_delay_samples > PCM_ECHO_REFERENCE_HISTORY_SAMPLES)
+		return_delay_samples = PCM_ECHO_REFERENCE_HISTORY_SAMPLES;
+	reference->scan_required_delay_samples = return_delay_samples;
+	return PCM_ECHO_REFERENCE_OK;
+}
+
 enum pcm_echo_reference_result pcm_echo_reference_start_scan(
 	struct pcm_echo_reference *reference,
 	uint32_t current_window_delay_samples,
 	uint32_t pre_samples)
 {
 	uint32_t stop;
+	uint32_t required;
 	uint32_t required_stop;
 
 	if (!pcm_echo_reference_is_valid(reference))
@@ -112,15 +151,21 @@ enum pcm_echo_reference_result pcm_echo_reference_start_scan(
 	if (stop > PCM_ECHO_REFERENCE_MAX_WINDOW_DELAY_SAMPLES)
 		stop = PCM_ECHO_REFERENCE_MAX_WINDOW_DELAY_SAMPLES;
 	/* A short initial hypothesis must not narrow away the documented
-	 * returned-echo delay.  The scan identifies the first sample of a
-	 * window, so account for its known reference point here. */
-	required_stop = PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES > pre_samples ?
-		PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES - pre_samples : 1u;
+	 * returned-echo delay, or a later one the owner expects.  The scan
+	 * identifies the first sample of a window, so account for its known
+	 * reference point here. */
+	required = reference->scan_required_delay_samples != 0 ?
+		reference->scan_required_delay_samples :
+		PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES;
+	required_stop = required > pre_samples ? required - pre_samples : 1u;
+	if (required_stop > PCM_ECHO_REFERENCE_MAX_WINDOW_DELAY_SAMPLES)
+		required_stop = PCM_ECHO_REFERENCE_MAX_WINDOW_DELAY_SAMPLES;
 	if (stop < required_stop)
 		stop = required_stop;
 	reference->scan_input_sum = 0;
 	reference->scan_input_energy = 0;
 	reference->scan_samples = 0;
+	reference->scan_seed_live = 0;
 	reference->scan_count = stop;
 	reference->scan_current_index = current_window_delay_samples - 1u;
 	reference->scan_pre_samples = pre_samples;
@@ -152,16 +197,22 @@ static inline bool centered_energy(
 	return true;
 }
 
+/* reference_floor: what the reference energy of a candidate that joined the
+ * scan late may not fall below; see scan_reference_floor. */
 static long double correlation_score(
 	const struct pcm_echo_reference *scan, uint32_t index,
-	long double input_variance)
+	long double input_variance, long double reference_floor)
 {
 	int64_t reference_sum = scan->scan_reference_sum[index];
 	struct wide_uint reference;
+	long double reference_energy;
 
 	if (!centered_energy(scan->scan_samples,
 		scan->scan_reference_energy[index], reference_sum, &reference))
 		return -1.0L;
+	reference_energy = moment_value(reference);
+	if (index >= scan->scan_seed_live && reference_energy < reference_floor)
+		reference_energy = reference_floor;
 	struct wide_uint cross = wide_subtract(
 		wide_product_s64(scan->scan_cross_energy[index], scan->scan_samples),
 		wide_product_s64(reference_sum, scan->scan_input_sum));
@@ -169,7 +220,7 @@ static long double correlation_score(
 		cross = wide_subtract(wide_from_u64(0), cross);
 	long double value = moment_value(cross);
 
-	return value * value / (moment_value(reference) * input_variance);
+	return value * value / (reference_energy * input_variance);
 }
 
 static uint32_t correlation_ppm(long double score)
@@ -192,6 +243,41 @@ static bool scan_report_is_due(const struct pcm_echo_reference *reference)
 	       count % PCM_ECHO_REFERENCE_SCAN_CADENCE == 0;
 }
 
+static uint32_t live_scan_count(const struct pcm_echo_reference *reference);
+
+/* A candidate the signal reached after the scan's evidence began has only
+ * the end of the scan in its reference sums: counted as it stands, its small
+ * reference energy lets a burst of noise no longer than its share score like
+ * a return (one in k for k observations, where a full candidate has one in
+ * the whole scan). Its energy is therefore taken for no less than that of a
+ * candidate which had the signal from the scan's first observation, the
+ * nearest and the furthest of them, or, where none had, the nearest of all.
+ * Its score then grows with its share, as a return that began late in a
+ * scan always did. Candidates that had the signal throughout are not
+ * touched, and with no signal marked that is every candidate. */
+static long double scan_reference_floor(const struct pcm_echo_reference *reference)
+{
+	uint32_t live = live_scan_count(reference);
+	uint32_t full[2] = { 0u, 0u };
+	long double floor = 0.0L;
+
+	if (!reference->signal_marked ||
+	    reference->scan_seed_live >= live || live == 0u)
+		return 0.0L;
+	if (reference->scan_seed_live != 0u)
+		full[1] = reference->scan_seed_live - 1u;
+	for (unsigned which = 0; which < 2u; ++which) {
+		struct wide_uint energy;
+
+		if (centered_energy(reference->scan_samples,
+			reference->scan_reference_energy[full[which]],
+			reference->scan_reference_sum[full[which]], &energy) &&
+		    moment_value(energy) > floor)
+			floor = moment_value(energy);
+	}
+	return floor;
+}
+
 static bool find_best_scan(
 	const struct pcm_echo_reference *reference, uint32_t *best_index,
 	long double *best_score, long double *current_score)
@@ -208,8 +294,10 @@ static bool find_best_scan(
 		reference->scan_input_energy, reference->scan_input_sum, &input))
 		return false;
 	long double input_variance = moment_value(input);
+	long double reference_floor = scan_reference_floor(reference);
 	for (uint32_t index = 0; index < reference->scan_count; ++index) {
-		long double score = correlation_score(reference, index, input_variance);
+		long double score = correlation_score(
+			reference, index, input_variance, reference_floor);
 
 		if (index == reference->scan_current_index)
 			*current_score = score;
@@ -234,12 +322,14 @@ static bool find_best_scan(
 		long double mass = 0.0L, best_mass = -1.0L;
 		for (uint32_t index = first; index < peak + bins; ++index) {
 			long double score = index < reference->scan_count ?
-				correlation_score(reference, index, input_variance) : -1.0L;
+				correlation_score(reference, index, input_variance,
+						  reference_floor) : -1.0L;
 			if (score >= *best_score / 4.0L)
 				mass += score;
 			if (index >= first + bins) {
 				uint32_t expired = index - bins;
-				long double removed = correlation_score(reference, expired, input_variance);
+				long double removed = correlation_score(
+					reference, expired, input_variance, reference_floor);
 				if (removed >= *best_score / 4.0L)
 					mass -= removed;
 			}
@@ -252,6 +342,29 @@ static bool find_best_scan(
 		}
 	}
 	return found;
+}
+
+/* Candidates whose reference sample belongs to the signal: all of them for
+ * an owner that marked none, else the delays that much signal has reached. */
+static uint32_t live_scan_count(const struct pcm_echo_reference *reference)
+{
+	uint32_t live;
+
+	if (!reference->signal_marked)
+		return reference->scan_count;
+	live = reference->signal_samples > reference->scan_pre_samples ?
+		reference->signal_samples - reference->scan_pre_samples : 0u;
+	return live < reference->scan_count ? live : reference->scan_count;
+}
+
+static void silence_scan_span(struct pcm_echo_reference *reference,
+	uint32_t first, uint32_t stop)
+{
+	for (uint32_t index = first; index < stop; ++index) {
+		reference->scan_reference_sum[index] = 0;
+		reference->scan_reference_energy[index] = 0;
+		reference->scan_cross_energy[index] = 0;
+	}
 }
 
 static void seed_scan_span(struct pcm_echo_reference *reference,
@@ -320,12 +433,20 @@ enum pcm_echo_reference_result pcm_echo_reference_scan_observe(
 
 	const int16_t *head = reference->samples + cursor + 1u;
 	const int16_t *tail = reference->samples + PCM_ECHO_REFERENCE_HISTORY_SAMPLES;
+	/* A candidate beyond the signal has silence for its reference sample:
+	 * nothing to add, and nothing but zeros to start from. */
+	uint32_t live = live_scan_count(reference);
+	uint32_t live_head = live < split ? live : split;
 	if (reference->scan_samples == 0) {
-		seed_scan_span(reference, 0, split, head, received_sample);
-		seed_scan_span(reference, split, reference->scan_count, tail, received_sample);
+		reference->scan_seed_live = live;
+		seed_scan_span(reference, 0, live_head, head, received_sample);
+		if (live > split)
+			seed_scan_span(reference, split, live, tail, received_sample);
+		silence_scan_span(reference, live, reference->scan_count);
 	} else {
-		accumulate_scan_span(reference, 0, split, head, received_sample);
-		accumulate_scan_span(reference, split, reference->scan_count, tail, received_sample);
+		accumulate_scan_span(reference, 0, live_head, head, received_sample);
+		if (live > split)
+			accumulate_scan_span(reference, split, live, tail, received_sample);
 	}
 	reference->scan_samples++;
 	if (!scan_report_is_due(reference) ||

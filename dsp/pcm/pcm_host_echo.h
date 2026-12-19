@@ -81,6 +81,27 @@ enum pcm_host_echo_result pcm_host_echo_init(
 enum pcm_host_echo_result pcm_host_echo_seed_window_delay(
 	struct pcm_host_echo *echo, uint32_t window_delay_samples);
 
+/* Tell the delay scan how far out a return is expected, when that is beyond
+ * its ordinary 700 ms reach: a measured round trip with whatever allowance
+ * the caller makes for a path that has moved since. The window stays where
+ * it is, so a near return keeps its direct coverage; the scan alone decides
+ * whether the model moves out there. A delay within the ordinary reach
+ * restores it. Transmit history may already be present, but training must
+ * not have begun. */
+enum pcm_host_echo_result pcm_host_echo_cover_return_delay(
+	struct pcm_host_echo *echo, uint32_t return_delay_samples);
+
+/* What is transmitted from the next sample on is the signal the model trains
+ * on; the delay scan takes everything sent before it for silence. A return
+ * of the earlier signal may still be arriving, and where that was a held
+ * tone it matches the history at every delay alike: an answering V.34 modem
+ * on a round trip of more than half a second otherwise settles on the first
+ * such delay and never finds the return of its training signal. Meant
+ * for the moment training begins; a scan that already holds evidence keeps
+ * it. */
+enum pcm_host_echo_result pcm_host_echo_mark_signal(struct pcm_host_echo *echo);
+bool pcm_host_echo_signal_is_marked(const struct pcm_host_echo *echo);
+
 /* Refine the initial delay hypothesis from the shared Phase-2 ranging result.
  * Transmit history may already be present, but training must not have begun. */
 enum pcm_host_echo_result pcm_host_echo_seed_phase2_delay(

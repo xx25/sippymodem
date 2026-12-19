@@ -21,12 +21,33 @@ static const uint32_t RESYNC_S_WAIT_SAMPLES = 1000u * 8u;
 static enum v34_call_result phase3_result(
 	enum v34_phase3_exchange_result result);
 
+/* A path can lengthen between ranging and echo training: on a call recorded
+ * on 2026-12-19 the far return came 29 ms later than the round trip measured
+ * seconds before, and 9 ms later again in data. */
+static const uint32_t ECHO_RETURN_ALLOWANCE_SAMPLES = 100u * 8u;
+
 static bool initialize_echo(struct pcm_host_echo *echo)
 {
 	/* Preserve near-return coverage. The shared scan independently locates
-	 * delayed returns; peer ranging only determines the training deadline. */
+	 * delayed returns; peer ranging determines the training deadline and
+	 * how far that scan must reach. */
 	return pcm_host_echo_init(echo) == PCM_HOST_ECHO_OK &&
 	       pcm_host_echo_seed_window_delay(echo, 1u) == PCM_HOST_ECHO_OK;
+}
+
+/* That scan ends 700 ms out, and a far return comes back one round trip
+ * after we sent it: beyond 700 ms it was never looked for, the model stayed
+ * empty or settled on a chance peak, and our own signal stayed in the
+ * received one at the level of the echo (22 dB under the peer on the calls
+ * of 2026-12-19, which cost two steps of receive rate). Have the scan reach
+ * the measured round trip and an allowance. The window is not moved there:
+ * ranging is no proof of an echo, and a near return keeps its coverage. Echo
+ * training starts in Phase 3, so the model is still empty here. */
+static bool cover_measured_echo_delay(
+	struct pcm_host_echo *echo, uint32_t round_trip_delay_samples)
+{
+	return pcm_host_echo_cover_return_delay(echo, round_trip_delay_samples +
+			ECHO_RETURN_ALLOWANCE_SAMPLES) == PCM_HOST_ECHO_OK;
 }
 
 /* V.34 11.3.2.1.1 anchors missing initial J to the end of INFO1c,
@@ -144,10 +165,11 @@ static bool echo_training_can_finish(const struct v34_call *call)
 		profile->symbol_rate_numerator - 1u) /
 		profile->symbol_rate_numerator;
 	/* A quiet prefix can precede a delayed return. Retain the shared
-	 * 700 ms acquisition horizon, or a longer measured RTD plus 50 ms,
-	 * before accepting a complete 512T interval of negligible input. */
+	 * 700 ms acquisition horizon, or a longer measured RTD and the
+	 * allowance the scan makes for it, before accepting a complete 512T
+	 * interval of negligible input. */
 	return_guard = call->round_trip_delay_samples +
-		V34_PHASE2_SAMPLE_RATE / 20u;
+		ECHO_RETURN_ALLOWANCE_SAMPLES;
 	if (return_guard < PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES)
 		return_guard = PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES;
 	return call->echo_quiet_samples >= minimum_samples &&
@@ -395,7 +417,9 @@ enum v34_call_result v34_call_init_from_phase2(
 	if (v34_full_retrain_init(
 		    &initialized.retrain, initialized.local_role) !=
 		    V34_PHASE2_TONE_OK ||
-	    !initialize_echo(&initialized.echo))
+	    !initialize_echo(&initialized.echo) ||
+	    !cover_measured_echo_delay(
+		    &initialized.echo, initialized.round_trip_delay_samples))
 		return V34_CALL_NUMERIC_FAILURE;
 	if (!v34_call_is_valid(&initialized))
 		return V34_CALL_NUMERIC_FAILURE;
@@ -806,6 +830,10 @@ static enum v34_call_result sample_phase2(
 		call->round_trip_delay_samples =
 			observation->events.phase2.round_trip_delay_samples;
 		call->round_trip_delay_stored = true;
+		/* A second ranging replaces the first one's reach as well. */
+		if (!cover_measured_echo_delay(
+			    &call->echo, call->round_trip_delay_samples))
+			return V34_CALL_NUMERIC_FAILURE;
 		/* The configured caller INFO1 template precedes peer capability
 		 * discovery. Bound it before INFO1 or a missing-probe retrain. */
 		if (call->local_role == V34_CALLING_STATION &&
@@ -1124,6 +1152,15 @@ enum v34_call_result v34_call_sample(
 		(call->stage == V34_CALL_PHASE2 ||
 		 call->stage == V34_CALL_RETRAIN_SILENCE) ?
 			PCM_HOST_ECHO_BYPASS : PCM_HOST_ECHO_FILTER_DATA;
+	/* Our Phase 3 signal begins: the model is to find the return of this,
+	 * and the return of what Phase 2 sent, a held tone at the end, may
+	 * still be on its way back. */
+	if (echo_mode == PCM_HOST_ECHO_TRAIN &&
+	    !pcm_host_echo_signal_is_marked(&call->echo) &&
+	    pcm_host_echo_mark_signal(&call->echo) != PCM_HOST_ECHO_OK) {
+		call->failed = true;
+		return V34_CALL_NUMERIC_FAILURE;
+	}
 	if (pcm_host_echo_predict(
 		    &call->echo, echo_mode, received_sample, &conditioned) !=
 	    PCM_HOST_ECHO_OK) {

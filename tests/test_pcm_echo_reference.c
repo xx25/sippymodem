@@ -19,6 +19,8 @@
 		}                                                              \
 	} while (0)
 
+#define ARRAY_LENGTH(array) (sizeof(array) / sizeof((array)[0]))
+
 enum {
 	DEFAULT_RETURN_DELAY = 2576,
 	FILTER_PRE_SAMPLES = 64,
@@ -305,6 +307,352 @@ static bool test_long_delay_scan(void)
 			      memcmp(&report, &unchanged, sizeof(report)) == 0,
 			      "intermediate scan published output");
 		}
+	}
+	return true;
+}
+
+/* A return 746 ms out, as on a long-haul call recorded on 2026-12-19: past
+ * what a scan from the front of the history reaches, and found once the
+ * owner has named a delay that far. */
+static bool test_required_delay(void)
+{
+	enum {
+		FAR_RETURN_DELAY = 5968,
+		FAR_FILTER_DELAY = FAR_RETURN_DELAY - FILTER_PRE_SAMPLES,
+		NAMED_DELAY = FAR_RETURN_DELAY + 800,
+		OBSERVED = 4096,
+	};
+	uint32_t ordinary = 0;
+
+	for (unsigned named = 0; named < 2; ++named) {
+		struct pcm_echo_reference reference = { 0 };
+		struct pcm_echo_reference_scan_result latest = { 0 };
+		bool reported = false;
+
+		CHECK(pcm_echo_reference_start_scan(
+			      &reference, 1u, FILTER_PRE_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK,
+		      "scan from the front of the history did not start");
+		ordinary = reference.scan_count;
+		CHECK(ordinary + FILTER_PRE_SAMPLES ==
+			      PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES,
+		      "ordinary reach is %u", ordinary + FILTER_PRE_SAMPLES);
+		if (named) {
+			CHECK(pcm_echo_reference_require_delay(
+				      &reference, NAMED_DELAY) ==
+				      PCM_ECHO_REFERENCE_OK &&
+			      reference.scan_count == ordinary &&
+			      reference.scan_current_index == 0,
+			      "naming a delay changed the scan in progress");
+			CHECK(pcm_echo_reference_start_scan(
+				      &reference, 1u, FILTER_PRE_SAMPLES) ==
+				      PCM_ECHO_REFERENCE_OK &&
+			      reference.scan_count + FILTER_PRE_SAMPLES ==
+				      NAMED_DELAY,
+			      "scan reaches %u, not the named %u",
+			      reference.scan_count + FILTER_PRE_SAMPLES,
+			      (unsigned)NAMED_DELAY);
+		}
+		for (size_t index = 0; index < NAMED_DELAY + OBSERVED; ++index) {
+			struct pcm_echo_reference_scan_result report;
+			int16_t received = index < FAR_RETURN_DELAY ? 0 :
+				reference_sample(index - FAR_RETURN_DELAY) / 2;
+			enum pcm_echo_reference_result result =
+				pcm_echo_reference_scan_observe(
+					&reference, received, &report);
+
+			CHECK(result == PCM_ECHO_REFERENCE_OK ||
+			      result == PCM_ECHO_REFERENCE_NOT_READY ||
+			      result == PCM_ECHO_REFERENCE_SCAN_READY,
+			      "far-return scan failed at %zu: %d", index, result);
+			if (result == PCM_ECHO_REFERENCE_SCAN_READY) {
+				latest = report;
+				reported = true;
+			}
+			CHECK(pcm_echo_reference_push(
+				      &reference, reference_sample(index)) ==
+				      PCM_ECHO_REFERENCE_OK,
+			      "far-return push failed at %zu", index);
+		}
+		CHECK(reported, "far-return scan made no report");
+		if (named)
+			CHECK(latest.best_window_delay_samples ==
+				      FAR_FILTER_DELAY &&
+			      latest.best_correlation_ppm > 400000u,
+			      "named far return not found: best=%u ppm=%u",
+			      latest.best_window_delay_samples,
+			      latest.best_correlation_ppm);
+		else
+			/* 1/32, what moves an unqualified model. */
+			CHECK(latest.best_correlation_ppm < 31250u,
+			      "ordinary scan reported %u ppm at %u for a "
+			      "return it cannot reach",
+			      latest.best_correlation_ppm,
+			      latest.best_window_delay_samples);
+	}
+	{
+		struct pcm_echo_reference reference = { 0 };
+		struct pcm_echo_reference corrupt;
+
+		CHECK(pcm_echo_reference_require_delay(NULL, NAMED_DELAY) ==
+			      PCM_ECHO_REFERENCE_INVALID_STATE,
+		      "missing owner accepted a required delay");
+		/* A window started beyond the named delay still gets its span. */
+		CHECK(pcm_echo_reference_require_delay(
+			      &reference, NAMED_DELAY) == PCM_ECHO_REFERENCE_OK &&
+		      pcm_echo_reference_start_scan(
+			      &reference, NAMED_DELAY, FILTER_PRE_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      reference.scan_count ==
+			      NAMED_DELAY + PCM_ECHO_REFERENCE_SCAN_SPAN,
+		      "named delay narrowed a later window's span: %u",
+		      reference.scan_count);
+		/* Within the ordinary reach: nothing to remember. */
+		CHECK(pcm_echo_reference_require_delay(&reference,
+			      PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      reference.scan_required_delay_samples == 0 &&
+		      pcm_echo_reference_start_scan(
+			      &reference, 1u, FILTER_PRE_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      reference.scan_count == ordinary,
+		      "ordinary delay left a longer reach: %u",
+		      reference.scan_count);
+		/* One sample past the ordinary reach is remembered and reached. */
+		CHECK(pcm_echo_reference_require_delay(&reference,
+			      PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES + 1u) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      reference.scan_required_delay_samples ==
+			      PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES + 1u &&
+		      pcm_echo_reference_start_scan(
+			      &reference, 1u, FILTER_PRE_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      reference.scan_count == ordinary + 1u,
+		      "reach one past the ordinary is %u", reference.scan_count);
+		/* Beyond the history: as far as a window can start. */
+		CHECK(pcm_echo_reference_require_delay(
+			      &reference, UINT32_MAX) == PCM_ECHO_REFERENCE_OK &&
+		      pcm_echo_reference_start_scan(
+			      &reference, 1u, FILTER_PRE_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      reference.scan_count ==
+			      PCM_ECHO_REFERENCE_MAX_WINDOW_DELAY_SAMPLES &&
+		      pcm_echo_reference_is_valid(&reference),
+		      "unbounded delay reaches %u", reference.scan_count);
+		corrupt = reference;
+		corrupt.scan_required_delay_samples =
+			PCM_ECHO_REFERENCE_HISTORY_SAMPLES + 1u;
+		CHECK(!pcm_echo_reference_is_valid(&corrupt),
+		      "required delay beyond the history was accepted");
+		corrupt.scan_required_delay_samples =
+			PCM_ECHO_REFERENCE_REQUIRED_DELAY_SAMPLES;
+		CHECK(!pcm_echo_reference_is_valid(&corrupt),
+		      "required delay within the ordinary reach was accepted");
+	}
+	return true;
+}
+
+/* What went out before the training signal can still be coming back when
+ * the scan begins, and a held tone matches its own return at every delay the
+ * history holds it at. Marked, the scan takes that history for silence and
+ * finds the return of the signal when it comes. */
+static bool test_marked_signal(void)
+{
+	enum {
+		RETURN_DELAY = 5968,
+		FILTER_DELAY = RETURN_DELAY - FILTER_PRE_SAMPLES,
+		TONE_SAMPLES = 9000,
+		REACH = RETURN_DELAY + 800,
+	};
+	/* 2400 Hz at 8 kHz repeats every ten samples. */
+	static const int16_t tone[10] = {
+		0, 7608, -4702, -4702, 7608, 0, -7608, 4702, 4702, -7608,
+	};
+
+	for (unsigned marked = 0; marked < 2; ++marked) {
+		struct pcm_echo_reference reference = { 0 };
+		struct pcm_echo_reference_scan_result early = { 0 }, late = { 0 };
+		bool have_early = false, have_late = false;
+		int16_t sent[TONE_SAMPLES + 2 * RETURN_DELAY];
+
+		for (size_t index = 0; index < ARRAY_LENGTH(sent); ++index)
+			sent[index] = index < TONE_SAMPLES ? tone[index % 10] :
+				reference_sample(index);
+		for (size_t index = 0; index < TONE_SAMPLES; ++index)
+			CHECK(pcm_echo_reference_push(&reference, sent[index]) ==
+				      PCM_ECHO_REFERENCE_OK,
+			      "tone push failed at %zu", index);
+		CHECK(pcm_echo_reference_require_delay(&reference, REACH) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      (!marked || pcm_echo_reference_mark_signal(&reference) ==
+				      PCM_ECHO_REFERENCE_OK) &&
+		      pcm_echo_reference_start_scan(
+			      &reference, 1u, FILTER_PRE_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK,
+		      "marked-signal scan did not start");
+		for (size_t index = TONE_SAMPLES; index < ARRAY_LENGTH(sent); ++index) {
+			struct pcm_echo_reference_scan_result report;
+			/* Half of what was sent one return delay ago. */
+			int16_t received = sent[index - RETURN_DELAY] / 2;
+			enum pcm_echo_reference_result result;
+
+			/* The owner starts its evidence afresh as it goes;
+			 * here once, when the signal's return begins. */
+			if (index == TONE_SAMPLES + RETURN_DELAY)
+				CHECK(pcm_echo_reference_start_scan(&reference, 1u,
+					      FILTER_PRE_SAMPLES) ==
+					      PCM_ECHO_REFERENCE_OK,
+				      "second scan did not start");
+			result = pcm_echo_reference_scan_observe(
+				&reference, received, &report);
+			CHECK(result == PCM_ECHO_REFERENCE_OK ||
+			      result == PCM_ECHO_REFERENCE_SCAN_READY,
+			      "marked-signal scan failed at %zu: %d", index, result);
+			if (result == PCM_ECHO_REFERENCE_SCAN_READY) {
+				if (index < TONE_SAMPLES + RETURN_DELAY) {
+					if (!have_early)
+						early = report;
+					have_early = true;
+				} else {
+					late = report;
+					have_late = true;
+				}
+			}
+			CHECK(pcm_echo_reference_push(&reference, sent[index]) ==
+				      PCM_ECHO_REFERENCE_OK,
+			      "signal push failed at %zu", index);
+		}
+		if (marked) {
+			/* Nothing of the signal has come back yet. */
+			CHECK(!have_early || early.best_correlation_ppm < 31250u,
+			      "the tone's return passed for the signal's: %u ppm at %u",
+			      early.best_correlation_ppm,
+			      early.best_window_delay_samples);
+			CHECK(reference.signal_samples ==
+				      ARRAY_LENGTH(sent) - TONE_SAMPLES,
+			      "signal count is %u", reference.signal_samples);
+		} else {
+			/* The fault this guards against: a confident answer at
+			 * a delay that is not the return's. */
+			CHECK(have_early && early.best_correlation_ppm > 400000u &&
+			      early.best_window_delay_samples != FILTER_DELAY,
+			      "unmarked tone return: %u ppm at %u",
+			      early.best_correlation_ppm,
+			      early.best_window_delay_samples);
+		}
+		CHECK(have_late && late.best_window_delay_samples == FILTER_DELAY &&
+		      late.best_correlation_ppm > 900000u,
+		      "the signal's return was not found (marked=%u): %u ppm at %u",
+		      marked, late.best_correlation_ppm,
+		      late.best_window_delay_samples);
+	}
+	{
+		struct pcm_echo_reference reference = { 0 };
+		struct pcm_echo_reference corrupt;
+
+		CHECK(pcm_echo_reference_mark_signal(NULL) ==
+			      PCM_ECHO_REFERENCE_INVALID_STATE &&
+		      pcm_echo_reference_mark_signal(&reference) ==
+			      PCM_ECHO_REFERENCE_OK && reference.signal_marked,
+		      "mark contract");
+		/* The count stops at the history's length. */
+		for (size_t index = 0;
+		     index < PCM_ECHO_REFERENCE_HISTORY_SAMPLES + 5u; ++index)
+			CHECK(pcm_echo_reference_push(&reference, 1) ==
+				      PCM_ECHO_REFERENCE_OK, "push failed");
+		CHECK(reference.signal_samples == PCM_ECHO_REFERENCE_HISTORY_SAMPLES &&
+		      pcm_echo_reference_is_valid(&reference),
+		      "signal count ran to %u", reference.signal_samples);
+		corrupt = reference;
+		corrupt.signal_marked = false;
+		CHECK(!pcm_echo_reference_is_valid(&corrupt),
+		      "a count without its mark was accepted");
+		/* Exactly the candidates the signal has reached take part: a
+		 * hundred samples of it reach delays of up to a hundred, and
+		 * the window of candidate i has its reference point
+		 * FILTER_PRE_SAMPLES + 1 + i back. */
+		{
+			struct pcm_echo_reference edge = { 0 };
+			struct pcm_echo_reference_scan_result unused;
+			const uint32_t reached = 100u - FILTER_PRE_SAMPLES;
+
+			for (size_t index = 0; index < 6000u; ++index)
+				CHECK(pcm_echo_reference_push(&edge, 1000) ==
+					      PCM_ECHO_REFERENCE_OK, "push failed");
+			CHECK(pcm_echo_reference_mark_signal(&edge) ==
+				      PCM_ECHO_REFERENCE_OK, "mark failed");
+			for (size_t index = 0; index < 100u; ++index)
+				CHECK(pcm_echo_reference_push(&edge, 3000) ==
+					      PCM_ECHO_REFERENCE_OK, "push failed");
+			CHECK(pcm_echo_reference_start_scan(
+				      &edge, 1u, FILTER_PRE_SAMPLES) ==
+				      PCM_ECHO_REFERENCE_OK &&
+			      pcm_echo_reference_scan_observe(&edge, 500, &unused) ==
+				      PCM_ECHO_REFERENCE_OK &&
+			      edge.scan_seed_live == reached &&
+			      edge.scan_reference_energy[reached - 1u] ==
+				      3000u * 3000u &&
+			      edge.scan_cross_energy[reached - 1u] == 3000 * 500 &&
+			      edge.scan_reference_energy[reached] == 0u &&
+			      edge.scan_cross_energy[reached] == 0,
+			      "the signal's edge is at candidate %u, energy %llu/%llu",
+			      edge.scan_seed_live,
+			      (unsigned long long)edge.scan_reference_energy[reached - 1u],
+			      (unsigned long long)edge.scan_reference_energy[reached]);
+		}
+	}
+	return true;
+}
+
+/* A candidate the signal has only just reached has little of it in its
+ * sums. A burst of noise no longer than that little must not score like the
+ * signal's return: at the first report, sixty observations of loud noise
+ * after a quiet start, with sixty candidates reached within those sixty. */
+static bool test_late_candidate_burst(void)
+{
+	enum { BEFORE = 9000, QUIET = 940, BURST = 60 };
+
+	for (uint32_t trial = 0; trial < 12; ++trial) {
+		struct pcm_echo_reference reference = { 0 };
+		struct pcm_echo_reference_scan_result report = { 0 };
+		bool reported = false;
+
+		for (size_t index = 0; index < BEFORE; ++index)
+			CHECK(pcm_echo_reference_push(&reference,
+				      reference_sample(index + trial * 7919u)) ==
+				      PCM_ECHO_REFERENCE_OK, "history push failed");
+		CHECK(pcm_echo_reference_mark_signal(&reference) ==
+			      PCM_ECHO_REFERENCE_OK &&
+		      pcm_echo_reference_start_scan(
+			      &reference, 1u, FILTER_PRE_SAMPLES) ==
+			      PCM_ECHO_REFERENCE_OK,
+		      "burst scan did not start");
+		for (size_t index = 0; index < QUIET + BURST; ++index) {
+			struct pcm_echo_reference_scan_result latest;
+			/* Nothing of ours in it: another sequence altogether. */
+			int16_t noise = reference_sample(
+				index * 31u + 77777u + trial * 104729u);
+			int16_t received = index < QUIET ? noise / 200 : noise;
+			enum pcm_echo_reference_result result =
+				pcm_echo_reference_scan_observe(
+					&reference, received, &latest);
+
+			CHECK(result == PCM_ECHO_REFERENCE_OK ||
+			      result == PCM_ECHO_REFERENCE_SCAN_READY,
+			      "burst scan failed at %zu: %d", index, result);
+			if (result == PCM_ECHO_REFERENCE_SCAN_READY) {
+				report = latest;
+				reported = true;
+			}
+			CHECK(pcm_echo_reference_push(&reference, reference_sample(
+				      BEFORE + index + trial * 7919u)) ==
+				      PCM_ECHO_REFERENCE_OK, "signal push failed");
+		}
+		/* 1/32 is what moves an unqualified model. */
+		CHECK(reported && report.best_correlation_ppm < 31250u,
+		      "trial %u: a burst scored %u ppm at window %u (reported=%d)",
+		      trial, report.best_correlation_ppm,
+		      report.best_window_delay_samples, reported);
 	}
 	return true;
 }
@@ -618,6 +966,8 @@ static bool test_large_centered_moments(bool varying_reference)
 int main(void)
 {
 	if (!test_ring_and_contracts() || !test_long_delay_scan() ||
+	    !test_required_delay() || !test_marked_signal() ||
+	    !test_late_candidate_burst() ||
 	    !test_cluster_scan(80u, FILTER_PRE_SAMPLES) ||
 	    !test_cluster_scan(2967u, FILTER_PRE_SAMPLES) ||
 	    !test_cluster_scan(11424u, FILTER_PRE_SAMPLES) ||

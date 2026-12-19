@@ -12,8 +12,11 @@
 enum {
 	SAMPLE_LIMIT = 140000,
 	LINE_DELAY_SAMPLES = 13,
-	LINE_DELAY_CAPACITY = 1666,
-	ECHO_DELAY_CAPACITY = 3333,
+	LONG_LINE_DELAY_SAMPLES = 1666,
+	/* 489 ms each way: a recorded long-haul call, whose far echo returned
+	 * one round trip (978 ms) out. */
+	LINE_DELAY_CAPACITY = 3912,
+	ECHO_DELAY_CAPACITY = 2 * LINE_DELAY_CAPACITY,
 	TEST_ECHO_DELAY_SAMPLES = 32,
 	NOMINAL_AMPLITUDE = 7000,
 	S_CONFIRMATION_SAMPLES = 8u * 8u,
@@ -612,7 +615,7 @@ static bool test_delayed_calls(void)
 		struct endpoint answerer;
 		struct channel channel = {
 			.pcma = pcma != 0u,
-			.delay_samples = LINE_DELAY_CAPACITY,
+			.delay_samples = LONG_LINE_DELAY_SAMPLES,
 		};
 
 		CHECK(endpoint_init(&caller, V34_CALLING_STATION) &&
@@ -692,9 +695,10 @@ static bool test_pcmu_call(void)
 	return true;
 }
 
-static bool run_echo_call(
+static bool run_echo_call_at(
 	enum v34_station_role echoed_role, bool pcma,
-	size_t echo_delay, size_t line_delay, struct endpoint *result)
+	size_t echo_delay, size_t line_delay, int gain_q15,
+	struct endpoint *result)
 {
 	struct channel channel = {
 		.pcma = pcma,
@@ -706,7 +710,7 @@ static bool run_echo_call(
 
 	channel.echo[echoed_role] = (struct self_echo){
 		.delay_samples = echo_delay,
-		.gain_q15 = 14000,
+		.gain_q15 = gain_q15,
 	};
 	CHECK(endpoint_init(&caller, V34_CALLING_STATION) &&
 	      endpoint_init(&answerer, V34_ANSWERING_STATION),
@@ -719,6 +723,14 @@ static bool run_echo_call(
 	connected = run_pair_until_frames(&caller, &answerer, &channel, 256u);
 	*result = echoed_role == V34_CALLING_STATION ? caller : answerer;
 	return connected;
+}
+
+static bool run_echo_call(
+	enum v34_station_role echoed_role, bool pcma,
+	size_t echo_delay, size_t line_delay, struct endpoint *result)
+{
+	return run_echo_call_at(echoed_role, pcma, echo_delay, line_delay,
+				14000, result);
 }
 
 static bool check_data_erasure(
@@ -790,11 +802,17 @@ static bool check_echo_call(
 
 	CHECK(run_echo_call(role, pcma, echo_delay, line_delay, &filtered),
 	      "cancelled %s-station echo did not reach mapped data", station);
-	CHECK(pcm_host_echo_is_ready(&filtered.call.echo) &&
-	      pcm_host_echo_window_delay_samples(&filtered.call.echo) <= echo_delay &&
-	      pcm_host_echo_window_delay_samples(&filtered.call.echo) +
-		      PCM_HOST_ECHO_FILTER_TAPS > echo_delay,
-	      "%s-station echo model was not retained", station);
+	/* The window the data-mode filter subtracts from, which need not be
+	 * the one acquisition last looked at. */
+	uint32_t active = pcm_host_echo_active_delay_owned(
+		&filtered.call.echo, PCM_HOST_ECHO_FILTER_DATA);
+
+	CHECK(pcm_host_echo_is_ready(&filtered.call.echo) && active != 0u &&
+	      active <= echo_delay &&
+	      active + PCM_HOST_ECHO_FILTER_TAPS > echo_delay,
+	      "%s-station echo model was not retained over its return: "
+	      "active window %u for a return at %zu", station, (unsigned)active,
+	      echo_delay);
 	return check_data_erasure(&filtered, false, false) &&
 	       check_data_erasure(&filtered, false, true) &&
 	       check_data_erasure(&filtered, true, false) &&
@@ -825,6 +843,66 @@ static bool test_delayed_echo_calls(void)
 		CHECK(check_echo_call(V34_CALLING_STATION, law != 0, 3333, 1666) &&
 		      check_echo_call(V34_ANSWERING_STATION, law != 0, 3333, 1666),
 		      "law %u delayed return did not verify mapped data", law);
+	return true;
+}
+
+/* Far returns beyond what the echo scan reaches from the front of the
+ * history, 700 ms: the measured round trip has to carry the scan out there
+ * before training starts. Only the calling station is checked at 978 ms. At
+ * that delay the answering station's own Phase 3 signal still returns while
+ * the caller's begins, which the receiver does not survive at this echo
+ * level. */
+static bool test_long_haul_echo_calls(void)
+{
+	for (unsigned law = 0; law < 2; ++law)
+		CHECK(check_echo_call(V34_CALLING_STATION, law != 0,
+				      ECHO_DELAY_CAPACITY, LINE_DELAY_CAPACITY),
+		      "law %u far return at 978 ms did not verify mapped data", law);
+	/* Two calls recorded on 2026-12-19. One ranged at 746 ms and its
+	 * return came back then. The other ranged at 688 ms, within reach,
+	 * and by Phase 3 the path had lengthened: the return came at 717 ms. */
+	CHECK(check_echo_call(V34_CALLING_STATION, true, 5968, 2984),
+	      "far return at 746 ms did not verify mapped data");
+	CHECK(check_echo_call(V34_CALLING_STATION, true, 5734, 2752),
+	      "far return 29 ms later than ranged did not verify mapped data");
+	/* The answering station, which is what a line mostly is. The tone it
+	 * held to the end of Phase 2 is still coming back when its Phase 3
+	 * begins, and until the scan took what was sent before Phase 3 for
+	 * silence the model settled where that tone begins in the history,
+	 * some 515 ms out, whatever the delay of the return (windows 4179,
+	 * 4136 and 4108 for returns at 4800, 5400 and 5968 samples). The
+	 * return is 20 dB down, as lines have it: at the 7 dB of the other
+	 * cases the station's own Phase 3 signal, still coming back when the
+	 * caller's begins, is more than its receiver survives at this
+	 * distance. */
+	for (unsigned far = 0; far < 3; ++far) {
+		static const uint16_t returns[] = { 4800, 5400, 5968 };
+		struct endpoint answered;
+		uint32_t window;
+
+		CHECK(run_echo_call_at(V34_ANSWERING_STATION, true, returns[far],
+				       returns[far] / 2u, 3277, &answered),
+		      "answering station with a far return at %u samples did "
+		      "not reach mapped data", returns[far]);
+		window = pcm_host_echo_active_delay_owned(
+			&answered.call.echo, PCM_HOST_ECHO_FILTER_DATA);
+		CHECK(pcm_host_echo_is_ready(&answered.call.echo) &&
+		      window != 0u && window <= returns[far] &&
+		      window + PCM_HOST_ECHO_FILTER_TAPS > returns[far],
+		      "answering station's far return at %u was not covered: "
+		      "ready=%d window=%u", returns[far],
+		      pcm_host_echo_is_ready(&answered.call.echo),
+		      (unsigned)window);
+	}
+	/* A round trip of exactly 600 ms leaves the scan as it was, and its
+	 * return, on time, is within the ordinary reach. */
+	CHECK(check_echo_call(V34_CALLING_STATION, false, 4800, 2400),
+	      "far return at 600 ms did not verify mapped data");
+	/* The scan's longer reach leaves the window at the front, where a
+	 * near return on such a line is. */
+	CHECK(check_echo_call(V34_CALLING_STATION, true, 32, LINE_DELAY_CAPACITY) &&
+	      check_echo_call(V34_ANSWERING_STATION, false, 32, LINE_DELAY_CAPACITY),
+	      "near echo failed on a long-haul line");
 	return true;
 }
 
@@ -1001,6 +1079,39 @@ static bool test_quiet_training_completion(void)
 		      "role %zu accepted a quiet model or missed its bounded early finish",
 		      role);
 	}
+	return true;
+}
+
+/* On a line with no echo at all the model never qualifies, and training
+ * ends once a return has had its time to come back and 512 symbols of quiet
+ * have followed: the measured round trip and the allowance the scan makes
+ * for a path that has lengthened since, here 750 + 100 ms. */
+static bool test_quiet_training_completion_long_line(void)
+{
+	enum {
+		LINE = 3000,
+		ROUND_TRIP = 2 * LINE,
+		ALLOWANCE = 800,
+		/* 512 symbols at the highest symbol rate, 3429 a second. */
+		QUIET = 1195,
+	};
+	struct endpoint caller;
+	struct endpoint answerer;
+	struct channel channel = { .pcma = true, .delay_samples = LINE };
+
+	CHECK(endpoint_init(&caller, V34_CALLING_STATION) &&
+	      endpoint_init(&answerer, V34_ANSWERING_STATION) &&
+	      run_initialized_pair(&caller, &answerer, &channel),
+	      "quiet long line did not reach mapped data");
+	const struct endpoint *endpoints[] = { &caller, &answerer };
+	for (size_t role = 0; role < ARRAY_LENGTH(endpoints); ++role)
+		CHECK(!pcm_host_echo_is_ready(&endpoints[role]->call.echo) &&
+		      endpoints[role]->phase3_transmit_samples >=
+			      ROUND_TRIP + ALLOWANCE + QUIET,
+		      "role %zu ended its quiet training after %u samples, before "
+		      "a return %u samples out and its allowance had passed",
+		      role, (unsigned)endpoints[role]->phase3_transmit_samples,
+		      (unsigned)ROUND_TRIP);
 	return true;
 }
 
@@ -1303,6 +1414,79 @@ static bool test_full_retrain(void)
 	      "PCMA calling-station retrain failed");
 	CHECK(exercise_full_retrain(V34_ANSWERING_STATION, true),
 	      "PCMA answering-station retrain failed");
+	return true;
+}
+
+/* A full retrain starts the echo model afresh, the scan's reach and the mark
+ * of the training signal with it: the ranging of the retrain has to carry the
+ * scan out to the far return again, and Phase 3 has to mark its signal again.
+ * The pair is followed sample by sample until both stations are back in data:
+ * retrain_online_pair's check of the resumed data does not hold on a delayed
+ * line, with or without an echo, though both stations do come back. */
+static bool test_long_haul_echo_retrain(void)
+{
+	enum { FAR_RETURN = 5968, FAR_LINE = FAR_RETURN / 2 };
+	struct endpoint caller;
+	struct endpoint answerer;
+	struct channel channel = { .pcma = true, .delay_samples = FAR_LINE };
+	bool caller_retrained = false;
+	bool answerer_retrained = false;
+	bool resumed = false;
+
+	channel.echo[V34_CALLING_STATION] = (struct self_echo){
+		.delay_samples = FAR_RETURN,
+		.gain_q15 = 14000,
+	};
+	CHECK(endpoint_init(&caller, V34_CALLING_STATION) &&
+	      endpoint_init(&answerer, V34_ANSWERING_STATION),
+	      "long-haul endpoints did not initialize");
+	caller.generated_mapping_frames = answerer.generated_mapping_frames = true;
+	caller.mapping_pattern_seed = answerer.peer_mapping_pattern_seed =
+		UINT32_C(0x34c011ab);
+	answerer.mapping_pattern_seed = caller.peer_mapping_pattern_seed =
+		UINT32_C(0x34a05e17);
+	CHECK(run_pair_until_frames(&caller, &answerer, &channel, 256u),
+	      "long-haul pair did not reach mapped data");
+	for (unsigned round = 0; round < 2; ++round) {
+		uint32_t active = pcm_host_echo_active_delay_owned(
+			&caller.call.echo, PCM_HOST_ECHO_FILTER_DATA);
+
+		CHECK(pcm_host_echo_is_ready(&caller.call.echo) && active != 0u &&
+		      active <= FAR_RETURN &&
+		      active + PCM_HOST_ECHO_FILTER_TAPS > FAR_RETURN,
+		      "%s the far return was not covered: ready=%d active window %u",
+		      round ? "after the retrain" : "at first",
+		      pcm_host_echo_is_ready(&caller.call.echo), (unsigned)active);
+		/* Each training marks its own signal, at either station. */
+		CHECK(pcm_host_echo_signal_is_marked(&caller.call.echo) &&
+		      pcm_host_echo_signal_is_marked(&answerer.call.echo),
+		      "%s a station trained on an unmarked signal",
+		      round ? "after the retrain" : "at first");
+		if (round != 0)
+			break;
+		/* What arrives while the line goes down and comes up again is
+		 * not the data pattern. */
+		caller.verify_mapping_frames = false;
+		answerer.verify_mapping_frames = false;
+		CHECK(v34_call_start_retrain(&caller.call) == V34_CALL_OK,
+		      "long-haul retrain was rejected");
+		for (size_t index = 0; index < SAMPLE_LIMIT && !resumed; ++index) {
+			struct v34_call_observation caller_observation;
+			struct v34_call_observation answerer_observation;
+
+			CHECK(channel_sample_pair(&channel, &caller, &answerer,
+				      &caller_observation, &answerer_observation),
+			      "long-haul retrain stopped at sample %zu", index);
+			caller_retrained |=
+				caller_observation.next == V34_CALL_RETRAIN_SILENCE;
+			answerer_retrained |=
+				answerer_observation.next == V34_CALL_RETRAIN_SILENCE;
+			resumed = caller_retrained && answerer_retrained &&
+				v34_call_is_online(&caller.call) &&
+				v34_call_is_online(&answerer.call);
+		}
+		CHECK(resumed, "long-haul retrain did not bring both stations back");
+	}
 	return true;
 }
 
@@ -3162,7 +3346,7 @@ static bool test_local_resync(void)
 		struct endpoint *responder = role == V34_CALLING_STATION ? &answerer : &caller;
 		struct channel channel = {
 			.pcma = role == V34_ANSWERING_STATION,
-			.delay_samples = round >= 2u ? LINE_DELAY_CAPACITY : 0u,
+			.delay_samples = round >= 2u ? LONG_LINE_DELAY_SAMPLES : 0u,
 		};
 		struct v34_call_configuration call_config = configuration(V34_CALLING_STATION);
 		struct v34_call_configuration answer_config = configuration(V34_ANSWERING_STATION);
@@ -3454,9 +3638,13 @@ int main(void)
 		{ "delayed PCMU and PCMA calls", test_delayed_calls },
 		{ "generated station echo", test_echo_calls },
 		{ "delayed station echo", test_delayed_echo_calls },
+		{ "far return beyond the first echo scan", test_long_haul_echo_calls },
+		{ "far return found again after a retrain", test_long_haul_echo_retrain },
 		{ "weak echo delay step", test_weak_echo_delay_step },
 		{ "fast echo delay step", test_fast_echo_delay_step },
 		{ "quiet training completion", test_quiet_training_completion },
+		{ "quiet training completion on a long line",
+		  test_quiet_training_completion_long_line },
 		{ "symmetric selected-rate calls", test_symmetric_calls },
 		{ "local and remote full retrain", test_full_retrain },
 		{ "startup retrain and B1 validation", test_startup_retrain },

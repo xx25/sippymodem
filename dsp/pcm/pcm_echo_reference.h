@@ -78,6 +78,27 @@ struct pcm_echo_reference {
 	 * reporting cadence. Zero invalidates all candidate moments until the
 	 * first eligible observation seeds them. Saturation retains evidence. */
 	uint32_t scan_samples;
+	/* Samples pushed since the owner said that what it sends from then on
+	 * is the signal a return is to be known by; they stop counting at the
+	 * history's length. Meaningful only while signal_marked. In a scan,
+	 * history from before the mark counts as silence: a return cannot come
+	 * back at a delay before that much of the signal has gone out, and
+	 * what went out earlier can be a held tone, which matches its own
+	 * return at every delay alike. See pcm_echo_reference_mark_signal. */
+	uint32_t signal_samples;
+	bool signal_marked;
+	/* Candidates the signal had already reached when the scan's evidence
+	 * began: all of them for an owner that marked none. One reached later
+	 * has only the end of the scan in its sums. Its reference energy is
+	 * then not allowed to count for less than that of a candidate which
+	 * had the signal throughout, or a burst of noise as short as its share
+	 * would score like a return. */
+	uint32_t scan_seed_live;
+	/* The return delay every scan started from now on must reach, when the
+	 * owner expects one beyond REQUIRED_DELAY_SAMPLES; zero otherwise. It
+	 * is the owner's knowledge of the line, not scan geometry: starting a
+	 * scan leaves it alone. See pcm_echo_reference_require_delay. */
+	uint32_t scan_required_delay_samples;
 };
 
 /* Current window of a validated active scan. Keep it derived from the scan
@@ -104,6 +125,22 @@ enum pcm_echo_reference_result pcm_echo_reference_window_index(
 	const struct pcm_echo_reference *reference, uint32_t first_age,
 	size_t count, size_t *index);
 
+/* From the next sample pushed on, the history is the signal that scans are
+ * to find the return of; what is already in it stays readable but is silence
+ * to them. An owner that never calls this has all of its history scanned. */
+enum pcm_echo_reference_result pcm_echo_reference_mark_signal(
+	struct pcm_echo_reference *reference);
+/* A scan reaches SCAN_SPAN past the window it starts from and never less
+ * than REQUIRED_DELAY_SAMPLES of return delay. An owner that expects a later
+ * return, such as a measured round trip of more than that, names it here and
+ * every scan started afterwards reaches it too, as far as a window can still
+ * start: MAX_WINDOW_DELAY_SAMPLES, so a return in the last MAX_WINDOW_SAMPLES
+ * - 1 less the window's reference point of the history (319 samples with a
+ * reference point of 64, just under 40 ms of its 1500) is never scored. The
+ * scan in progress is not changed. A delay within the ordinary reach, zero
+ * included, restores it. */
+enum pcm_echo_reference_result pcm_echo_reference_require_delay(
+	struct pcm_echo_reference *reference, uint32_t return_delay_samples);
 enum pcm_echo_reference_result pcm_echo_reference_start_scan(
 	struct pcm_echo_reference *reference,
 	uint32_t current_window_delay_samples,
