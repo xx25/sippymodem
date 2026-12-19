@@ -60,7 +60,11 @@ static bool peer_sample(struct peer *peer, bool quiet, int16_t input, int16_t *o
 	return true;
 }
 
-enum scenario { RECOVER, CHANGED, MALFORMED, SINGLE_MENU, LOST_MEDIA, RETRY_TIMEOUT };
+enum scenario { RECOVER, CHANGED, MALFORMED, SINGLE_MENU, LOST_MEDIA, RETRY_TIMEOUT, LATE_JM };
+
+/* The answerer received CJ, but its last JM sequences are still crossing a
+ * 980 ms round trip (a transatlantic VoIP route) when the handoff starts. */
+enum { LATE_JM_SAMPLES = V8_ANSAM_SAMPLE_RATE * 98 / 100 };
 
 static bool run_case(enum g711_law law, enum scenario scenario)
 {
@@ -74,7 +78,8 @@ static bool run_case(enum g711_law law, enum scenario scenario)
 	for (unsigned n = 0; n < 2 * V8_HANDOFF_WINDOW_SAMPLES + 2u; ++n) {
 		int16_t received, output = 1234, untouched = 5678;
 		bool quiet = (scenario == SINGLE_MENU && peer.sequences != 0) ||
-			(scenario == RETRY_TIMEOUT && retry.transmitting);
+			(scenario == RETRY_TIMEOUT && retry.transmitting) ||
+			(scenario == LATE_JM && n >= LATE_JM_SAMPLES);
 		CHECK(peer_sample(&peer, quiet, input, &received), "peer step");
 		enum v8_handoff_result result = v8_handoff_retry_sample(&retry,
 			g711_quantize(law, received), scenario != LOST_MEDIA || n % 1024 != 0, &output);
@@ -116,7 +121,7 @@ static bool run_case(enum g711_law law, enum scenario scenario)
 static bool test_retry(void)
 {
 	for (enum g711_law law = G711_LAW_PCMU; law <= G711_LAW_PCMA; ++law)
-		for (enum scenario scenario = RECOVER; scenario <= RETRY_TIMEOUT; ++scenario)
+		for (enum scenario scenario = RECOVER; scenario <= LATE_JM; ++scenario)
 			CHECK(run_case(law, scenario), "scenario %u law %u", scenario, law);
 	return true;
 }
@@ -127,7 +132,8 @@ static bool test_bounds(void)
 	struct peer peer;
 	int16_t output = 1234;
 	CHECK(setup(&retry, &peer, false, false), "setup");
-	retry.remaining = V8_HANDOFF_WINDOW_SAMPLES + 1u;
+	retry.remaining =
+		V8_HANDOFF_SETTLE_SAMPLES + V8_HANDOFF_WINDOW_SAMPLES + 1u;
 	saved = retry;
 	CHECK(v8_handoff_retry_sample(&retry, 0, true, &output) == V8_HANDOFF_INVALID &&
 	      !memcmp(&retry, &saved, sizeof(retry)) && output == 1234, "invalid count changed state");

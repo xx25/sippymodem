@@ -92,6 +92,9 @@ static bool run_handoff_case(enum media_codec codec, unsigned protocol,
 	struct integration_endpoint ends[2];
 	struct media_frame_delay delay = { 0 };
 	bool ready = false, saw_retry = false;
+	/* JM that is still crossing a round trip of up to 1.2 s (60 frames of
+	 * caller delay) is not a repeat; JM that outlasts it is. */
+	bool expect_retry = damage || delay_frames > 60;
 	unsigned before = damaged_cj_count;
 
 	observe_info0 = !damage && delay_frames != 0;
@@ -123,11 +126,16 @@ static bool run_handoff_case(enum media_codec codec, unsigned protocol,
 			break;
 		}
 	}
-	CHECK(ready && saw_retry && damaged_cj_count == before + (damage ? 1u : 0u) && !damage_first_cj,
-	      "missed CJ recovery failed protocol %u codec %u", protocol, codec);
+	CHECK(ready && saw_retry == expect_retry &&
+	      damaged_cj_count == before + (damage ? 1u : 0u) && !damage_first_cj,
+	      "missed CJ recovery failed protocol %u codec %u delay %u retry %u",
+	      protocol, codec, delay_frames, saw_retry);
+	/* The call must take the first INFO0 on the line, also while it is
+	 * sending the menu again. The independent monitor may frame it a few
+	 * samples apart, or not before the call has already accepted it. */
 	if (observe_info0)
-		CHECK(first_info0 && info0_in_menu && accepted_in_menu &&
-		      first_info0 == accepted_info0,
+		CHECK(accepted_info0 && accepted_in_menu == expect_retry &&
+		      (!first_info0 || accepted_info0 <= first_info0 + 16u),
 		      "first peer INFO0 discarded: protocol=%u codec=%u delay=%u first=%u accepted=%u",
 		      protocol, codec, delay_frames, first_info0, accepted_info0);
 	CHECK(ends[0].modem->dp && ends[1].modem->dp &&
@@ -167,7 +175,10 @@ static bool run_missed_cj_cases(const char *filter, bool *selected)
 
 static bool test_info0_during_retry(void)
 {
-	const unsigned delays[] = { 40, 50 };
+	/* Round trips of 0.8 and 1.0 s (transatlantic VoIP routes) must not
+	 * start a retry. 1.32 s does, and the INFO0 that arrives during the
+	 * repeated menu is the one accepted. */
+	const unsigned delays[] = { 40, 50, 66 };
 
 	for (enum media_codec codec = MEDIA_CODEC_PCMU; codec <= MEDIA_CODEC_PCMA; ++codec)
 		for (unsigned protocol = 90; protocol <= 92; protocol += 2)

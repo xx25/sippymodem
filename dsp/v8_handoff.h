@@ -4,7 +4,15 @@
 
 #include "v8_calling.h"
 
-enum { V8_HANDOFF_WINDOW_SAMPLES = 2 * V8_ANSAM_SAMPLE_RATE };
+enum {
+	V8_HANDOFF_WINDOW_SAMPLES = 2 * V8_ANSAM_SAMPLE_RATE,
+	/* JM that left the answerer before our CJ arrived is still on the line
+	 * for one round trip after the handoff. It is not evidence of a missed
+	 * CJ: listen for a repeat only after this interval. Two matching JM
+	 * sequences are still needed after it, which together keeps the retry
+	 * quiet on round trips up to about 1.2 s. */
+	V8_HANDOFF_SETTLE_SAMPLES = V8_ANSAM_SAMPLE_RATE * 6 / 10,
+};
 
 enum v8_handoff_result {
 	V8_HANDOFF_LISTEN,
@@ -16,7 +24,8 @@ enum v8_handoff_result {
 
 /* One initial handoff, owned by its receiving datapump. A fresh repeated JM
  * can recover a missed CJ without changing the ordinary V.8 exchange. The
- * owner must stop calling this as soon as initial INFO0 succeeds. */
+ * owner must stop calling this as soon as initial INFO0 succeeds. The count
+ * starts at the settling interval plus the window. */
 struct v8_handoff_retry {
 	union {
 		struct {

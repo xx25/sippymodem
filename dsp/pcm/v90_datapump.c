@@ -328,7 +328,8 @@ static struct v90_datapump *v90_from_dp(struct dp *dp)
 	closed = datapump->call_started && datapump->call.stage == PCM_CALL_CLOSED;
 	disconnecting = datapump->call_started && pcm_call_is_disconnecting(&datapump->call);
 	if (&datapump->dp != dp || datapump->role != role ||
-	    datapump->v8_retry.remaining > V8_HANDOFF_WINDOW_SAMPLES ||
+	    datapump->v8_retry.remaining >
+		    V8_HANDOFF_SETTLE_SAMPLES + V8_HANDOFF_WINDOW_SAMPLES ||
 	    (datapump->v8_fallback_ready &&
 	     (!datapump->startup.quick_connect || !datapump->call_started ||
 	      datapump->call.stage != PCM_CALL_QC)) ||

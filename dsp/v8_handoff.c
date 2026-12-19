@@ -25,7 +25,8 @@ bool v8_handoff_retry_init(struct v8_handoff_retry *retry,
 		return false;
 	initialized.local_menu = *local;
 	initialized.joint_menu = *joint;
-	initialized.remaining = V8_HANDOFF_WINDOW_SAMPLES;
+	initialized.remaining =
+		V8_HANDOFF_SETTLE_SAMPLES + V8_HANDOFF_WINDOW_SAMPLES;
 	*retry = initialized;
 	return true;
 }
@@ -35,7 +36,10 @@ enum v8_handoff_result v8_handoff_retry_sample(struct v8_handoff_retry *retry,
 {
 	if (retry == NULL || transmit == NULL ||
 	    memory_regions_overlap(retry, sizeof(*retry), transmit, sizeof(*transmit)) ||
-	    retry->remaining > V8_HANDOFF_WINDOW_SAMPLES)
+	    retry->remaining >
+		    V8_HANDOFF_SETTLE_SAMPLES + V8_HANDOFF_WINDOW_SAMPLES ||
+	    (retry->transmitting &&
+	     retry->remaining > V8_HANDOFF_WINDOW_SAMPLES))
 		return V8_HANDOFF_INVALID;
 	if (retry->remaining == 0)
 		return V8_HANDOFF_FINISHED;
@@ -45,7 +49,8 @@ enum v8_handoff_result v8_handoff_retry_sample(struct v8_handoff_retry *retry,
 		bool ready, confirmed = false;
 		struct v8_menu joint;
 
-		if (!available) {
+		/* JM still in flight is not evidence, and neither is lost media. */
+		if (!available || retry->remaining >= V8_HANDOFF_WINDOW_SAMPLES) {
 			if (v8_fsk_init(&retry->state.monitor.fsk, V8_CALLING_STATION) != V8_FSK_OK ||
 			    v8_menu_detector_init(&retry->state.monitor.menu) != V8_MENU_OK)
 				return V8_HANDOFF_INVALID;
