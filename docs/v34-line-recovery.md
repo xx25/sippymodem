@@ -79,6 +79,28 @@ count. A supervisory Final answers the question.
 | `peer-probe dropped ms=` | LAPM left data transfer, began its own recovery or met flow control |
 | `peer-probe cancelled ms=` | a new guard took the receiver before the answer |
 
+The probe has a second cause, which needs no cut that we can see and no echo
+to see it by. A peer whose receiver no longer reads us goes on sending its
+status enquiry (RR command, P=1, acknowledging nothing new), and each one
+restarts our idle timer, so with nothing of our own outstanding LAPM would
+answer such polls for as long as they come. A USR Courier did that for 18 s
+on 2026-12-19: no UA to our SABME, then eleven polls 1.5 s apart. Two such
+polls in a row, far enough apart for our Final to have arrived in between
+(the round trip, two supervisory frames and 250 ms), start the probe; so
+does a single poll that comes in place of UA. A peer that answers the probe
+is asked again only after four polls, which stays under the five retries
+and more a peer makes before it gives the link up, and after two again once
+its polls come at less than half that pace or the line has been retrained.
+Polls are not counted while we are busy or have information outstanding
+(T401 asks for us then), and a probe is dropped if our own receiver stops
+reading the line before the answer.
+
+| Line | Meaning |
+| --- | --- |
+| `lapm-up ua=none by=poll\|command\|response\|information` | the link came up on the peer's first numbered frame, with no UA (V.42 8.3.2.1) |
+| `peer-repoll polls= gap_ms= need=` | that many polls in a row, the shortest time between two, and how many it takes at present: the probe starts |
+| `peer-repoll ua=none need=` | a poll was all the answer our SABME got: the probe starts |
+
 ### 4. Resync
 
 A silent probe starts a rate renegotiation that offers the present rates
@@ -214,10 +236,13 @@ echo is being cancelled; near 900 it is not.
 - Our receiver alone does not answer a peer's renegotiation S after an
   81-sample cut; the whole modem did after 170.
 - Whether hardware modems answer the resync in the field was known from one
-  USR Courier call when this was written.
+  USR Courier call when this was written; a second, on 2026-12-19, answered
+  it in 1.8 s.
 - A far echo beyond 700 ms has been seen cancelled on real calls only as the
   calling station; the answering station's case is covered by the call test
   alone.
+- A deaf peer that repeats its own information frames instead of polling is
+  not noticed by the poll count.
 
 The bench that exercises all of this is described under
 [Splice bench](testing.md#splice-bench).

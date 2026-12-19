@@ -1799,14 +1799,32 @@ static int process_v34(
 			}
 		}
 	}
-	/* The peer went silent after our receiver recovered from a splice: it
-	 * lost us. V.34 11.6 offers the rate renegotiation for just this, "to
-	 * resynchronize the receiver without going through a complete
-	 * retrain", and a hardware modem in the field answered one a second
-	 * and a half after such a jump; the short exchange costs a second
-	 * where the whole training costs seven. If the peer does not answer
-	 * its S, misses the exchange, or completes it and still acknowledges
-	 * nothing, the whole training follows. */
+	/* It does not take a splice we can see for the peer to lose us. One
+	 * that polls again and again, although we answer each time, is not
+	 * getting our Finals; with nothing of our own outstanding LAPM would
+	 * answer such polls for as long as they come. A peer whose receiver was
+	 * upset while it trained on us sent eight of them, a second and a half
+	 * apart, before it tried a rate change of its own. Ask it ourselves: a
+	 * probe left unanswered is dealt with below, as after a splice. Only a
+	 * receiver that hears can ask. */
+	if (training_session_is_online(&datapump->training) &&
+	    datapump->splice_guard.state == SPLICE_GUARD_IDLE &&
+	    !v34_timeline_repair_is_running(&datapump->timeline)) {
+		if (!datapump->call.state.phase4.receive.data_erasure)
+			(void)modem_ec_probe_repolling_peer(dp->modem,
+				datapump->call.round_trip_delay_samples);
+		else
+			/* Finals lost on us would be laid to the peer. */
+			(void)modem_ec_cancel_repoll_probe(dp->modem);
+	}
+	/* The peer went silent after our receiver recovered from a splice, or
+	 * goes on polling unanswered: it lost us. V.34 11.6 offers the rate
+	 * renegotiation for just this, "to resynchronize the receiver without
+	 * going through a complete retrain", and a hardware modem in the field
+	 * answered one a second and a half after such a jump; the short
+	 * exchange costs a second where the whole training costs seven. If the
+	 * peer does not answer its S, misses the exchange, or completes it and
+	 * still acknowledges nothing, the whole training follows. */
 	if (training_session_is_online(&datapump->training) &&
 	    datapump->splice_guard.state == SPLICE_GUARD_IDLE &&
 	    modem_ec_take_peer_probe(dp->modem)) {

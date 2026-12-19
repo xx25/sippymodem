@@ -5797,6 +5797,10 @@ enum v34_splice_kind {
 	/* As DEAF_STILL, and half a second into that the far end starts the
 	 * whole training itself. */
 	V34_SPLICE_DEAF_FAR_RETRAIN,
+	/* No splice at all, and no fault its own receiver could notice: the far
+	 * end's link layer stops getting our frames, on a link that carries
+	 * nothing of ours, and it polls on and leaves the recovery to us. */
+	V34_SPLICE_DEAF_POLLING,
 };
 
 enum { V34_SPLICE_RING = 8192 };
@@ -5898,6 +5902,13 @@ static bool splice_command(struct integration_endpoint *endpoint, const char *co
 	return ok;
 }
 
+/* What a link layer that reads nothing of ours does with our frames. */
+static void splice_drop_frame(void *framer, frame_t *frame)
+{
+	(void)framer;
+	(void)frame;
+}
+
 static void splice_print_diag(struct modem *modem, const char *who)
 {
 	char text[MODEM_DIAG_TEXT];
@@ -5912,6 +5923,11 @@ struct v34_splice_result {
 	unsigned outage_ms, outage_far_ms;
 	unsigned retrains_us, retrains_far, splices, splice_fails, probe_silent;
 	unsigned resyncs, resync_fails;
+	/* What our side had already counted when the fault was applied. */
+	unsigned lead_resyncs, lead_probe_silent;
+	/* The last probe found silent was one the far end's repeated polls
+	 * had asked for. */
+	bool repoll_probe;
 	unsigned rx_cuts_us, rx_cuts_far;
 	int rx_cut_shift;
 	bool stepped;
@@ -5941,7 +5957,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	struct integration_endpoint *caller_endpoint,
 	struct integration_endpoint *answerer_endpoint)
 {
-	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train", "deafen", "far-only", "echo-twice", "deaf-still", "deaf-far-retrain" };
+	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train", "deafen", "far-only", "echo-twice", "deaf-still", "deaf-far-retrain", "deaf-polling" };
 	const enum media_codec codec = MEDIA_CODEC_PCMA;
 #define caller (*caller_endpoint)
 #define answerer (*answerer_endpoint)
@@ -5979,7 +5995,11 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	unsigned long got_us[64] = { 0 }, got_far[64] = { 0 };
 	/* The longest stall after the step, per direction (to us, to far). */
 	unsigned zero_run[2] = { 0 }, longest_zero[2] = { 0 };
-	bool stepped = false;
+	bool stepped = false, far_deaf = false;
+	unsigned lead_resyncs = 0, lead_probe_silent = 0;
+	bool repoll_probe = false, repolled_probe_out = false;
+	unsigned silent_seen = 0;
+	void (*far_rx_complete)(void *framer, frame_t *frame) = NULL;
 	uint64_t sent[2] = { 0 }, arrived[2] = { 0 };
 	unsigned long corrupt[2] = { 0 };
 	bool locked[2] = { false, false };
@@ -6014,7 +6034,10 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 			uint8_t chunk[40];
 			for (unsigned i = 0; i < sizeof(chunk); ++i)
 				chunk[i] = splice_stream_byte(sent[direction] + i, direction);
-			int accepted = modem_data_write(from->modem, chunk, sizeof(chunk));
+			/* Our DTE has nothing to say: no I frame of ours is ever
+			 * outstanding, so no T401 of ours ever runs. */
+			int accepted = kind == V34_SPLICE_DEAF_POLLING && direction == 1 ? 0 :
+				modem_data_write(from->modem, chunk, sizeof(chunk));
 			if (accepted > 0)
 				sent[direction] += (uint64_t)accepted;
 			for (size_t i = 0; i < to->output_count; ++i) {
@@ -6073,8 +6096,31 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 				CHECK(caller.modem->dp->op->retrain(caller.modem->dp) == 0,
 				      "the far datapump refused a retrain");
 		}
+		/* The far end stands for a modem that does not retrain when its
+		 * polls go unanswered, as the one recorded on 2026-12-19 did not
+		 * through eleven of them: its LAPM's request for one stays claimed
+		 * until we have acted. Its polls, T401 apart, are all we get. Our
+		 * short exchange is what lets it read us again. */
+		/* The probe found silent was the one the far end's polls had
+		 * asked for: its origin, as it stood a frame before the verdict. */
+		if (answerer.modem->diag.probe_silent != silent_seen) {
+			silent_seen = answerer.modem->diag.probe_silent;
+			repoll_probe = repolled_probe_out;
+		}
+		repolled_probe_out = answerer.modem->ec.lapm.peer_probe &&
+			answerer.modem->ec.lapm.peer_probe_repolled;
+		if (kind == V34_SPLICE_DEAF_POLLING && far_deaf) {
+			if (answerer.modem->diag.resyncs == 0) {
+				caller.modem->ec.lapm.stalled_retrain = true;
+			} else {
+				caller.modem->packer.hdlc.rx_complete = far_rx_complete;
+				far_deaf = false;
+			}
+		}
 		if (frame == step_frame) {
 			stepped = true;
+			lead_resyncs = answerer.modem->diag.resyncs;
+			lead_probe_silent = answerer.modem->diag.probe_silent;
 			fprintf(stderr, "[ SPLICE ] step at +%u s\n", (frame - connected) / FPS);
 			switch (kind) {
 			case V34_SPLICE_ECHO_ONLY:
@@ -6084,6 +6130,11 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 			case V34_SPLICE_DEAFEN:
 			case V34_SPLICE_DEAF_STILL:
 			case V34_SPLICE_DEAF_FAR_RETRAIN: ch.forward += step; ch.far_extra = 10; break;
+			case V34_SPLICE_DEAF_POLLING:
+				far_rx_complete = caller.modem->packer.hdlc.rx_complete;
+				caller.modem->packer.hdlc.rx_complete = splice_drop_frame;
+				far_deaf = true;
+				break;
 			case V34_SPLICE_REVERSE: ch.reverse += step; break;
 			case V34_SPLICE_BURST:
 			case V34_SPLICE_TRAIN: ch.burst_samples = 160; break;
@@ -6122,6 +6173,9 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 		.splice_fails = answerer.modem->diag.splice_fails,
 		.probe_silent = answerer.modem->diag.probe_silent,
 		.resyncs = answerer.modem->diag.resyncs,
+		.lead_resyncs = lead_resyncs,
+		.lead_probe_silent = lead_probe_silent,
+		.repoll_probe = repoll_probe,
 		.resync_fails = answerer.modem->diag.resync_fails,
 		.rx_cuts_us = answerer.modem->diag.rx_cuts,
 		.rx_cuts_far = caller.modem->diag.rx_cuts,
@@ -6186,7 +6240,7 @@ static bool run_v34_splice_study(void)
 		}
 	}
 	unsigned ran = 0;
-	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_DEAF_FAR_RETRAIN; ++kind) {
+	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_DEAF_POLLING; ++kind) {
 		if (kinds[0] != '\0' && !strchr(kinds, kind < 10 ? '0' + kind : 'a' + kind - 10))
 			continue;
 		ran++;
@@ -6200,7 +6254,7 @@ static bool run_v34_splice_study(void)
 				return false;
 		}
 	}
-	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-9, a-d)", kinds);
+	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-9, a-e)", kinds);
 	return true;
 }
 
@@ -6365,6 +6419,33 @@ static bool run_v34_splice_suite(void)
 	      result.splice_fails, result.probe_silent, result.resyncs, result.resync_fails,
 	      result.outage_ms, result.outage_far_ms, result.corrupt_us, result.corrupt_far);
 	fprintf(stderr, "[       OK ] V.34 data mode re-finds an echo moved by a playout splice\n");
+	/* Nothing moved that we could see, no echo to see it by, and nothing
+	 * of ours outstanding: the far end's link layer just stops getting our
+	 * frames and polls every T401, and each poll restarts our T403. Left to
+	 * LAPM we answer until its fifth poll goes unanswered and it drops the
+	 * link, 18 s on. The second poll, 3 s after the first and so sent with
+	 * our Final long overdue, starts a probe instead; its silence starts
+	 * the resync the far end answers, and data flows again 8.7 s after it
+	 * stopped. */
+	if (!run_v34_splice_case(V34_SPLICE_DEAF_POLLING, 0, "AT+MS=34,0,2400,33600\r",
+			-60.0, 24u, &result))
+		return false;
+	/* The probe and the resync have to come after the far end went deaf:
+	 * one counted in the ten seconds before would satisfy the totals. */
+	CHECK(result.online && result.retrains_us == 1 && result.retrains_far == 1 &&
+	      result.splices == 0 && result.probe_silent == 1 &&
+	      result.resyncs == 1 && result.resync_fails == 0 &&
+	      result.lead_probe_silent == 0 && result.lead_resyncs == 0 &&
+	      result.repoll_probe &&
+	      result.outage_ms <= 11000u && result.corrupt_us == 0 &&
+	      result.locked_us && result.arrived_us > 0,
+	      "far end polling unheard: online=%d repoll=%d retrains %u/%u splices=%u silent=%u(%u before) "
+	      "resyncs=%u/%u(%u before) outage %u ms corrupt %lu",
+	      result.online, result.repoll_probe, result.retrains_us, result.retrains_far, result.splices,
+	      result.probe_silent, result.lead_probe_silent, result.resyncs,
+	      result.resync_fails, result.lead_resyncs, result.outage_ms,
+	      result.corrupt_us);
+	fprintf(stderr, "[       OK ] V.34 data mode asks a peer that keeps polling whether it hears us\n");
 	return true;
 }
 

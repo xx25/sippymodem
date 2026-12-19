@@ -86,6 +86,18 @@ enum {
 	/* A peer probe waits one frame each way, the round trip and this. */
 	LAPM_PEER_PROBE_MARGIN_MS = 500,
 	LAPM_PEER_PROBE_MIN_MS = 1000,
+	/* A peer that repeats its status enquiry: this many polls in a row
+	 * before we ask whether it reads us, at first; how far that may grow
+	 * for a peer that then answers, which has to stay under the retries a
+	 * peer makes before it gives the link up (five and more, seen); and
+	 * what a repeat must leave, over a round trip and our Final itself,
+	 * for that Final to have come first. */
+	LAPM_PEER_REPOLLS = 2,
+	LAPM_PEER_REPOLLS_MAX = 4,
+	LAPM_PEER_REPOLL_MARGIN_MS = 250,
+	/* A probe begun again this soon after a guard dropped one that the
+	 * peer's polls had asked for is that probe; later it is a new one. */
+	LAPM_PEER_REPOLL_REISSUE_MS = 2000,
 };
 
 static bool xid_pending(const struct lapm_state *l);
@@ -1763,6 +1775,51 @@ static bool valid_unnumbered_frame(const struct lapm_state *l, const frame_t *f)
 	}
 }
 
+/* One more status enquiry of a ready peer that acknowledges nothing new. A
+ * peer that answered our SABME with it, and with no UA, gave the same sign
+ * as one repeating a poll: what we sent last did not reach it. */
+static void note_peer_repoll(struct lapm_state *l, bool unanswered_sabme)
+{
+	unsigned long now = l->modem->count;
+	uint32_t gap = UINT32_MAX;
+
+	if (l->peer_repolls != 0) {
+		unsigned long since = now - l->peer_repoll_sample;
+
+		gap = since < UINT32_MAX ? (uint32_t)since : UINT32_MAX - 1u;
+	}
+	l->peer_repoll_sample = now;
+	if (unanswered_sabme) {
+		/* No predecessor to be measured from, and none needed. */
+		if (l->peer_repolls < l->peer_repoll_need)
+			l->peer_repolls = l->peer_repoll_need;
+		l->peer_repoll_gap = UINT32_MAX;
+		return;
+	}
+	/* Sent before our Final to the last one could have arrived: it shows
+	 * nothing either way, and whatever follows is measured from it. */
+	if (gap < l->peer_repoll_apart) {
+		l->peer_repolls = 1;
+		l->peer_repoll_gap = UINT32_MAX;
+		return;
+	}
+	if (gap == UINT32_MAX) {
+		/* The first of a run. */
+		l->peer_repoll_gap = UINT32_MAX;
+	} else {
+		/* Polls at less than half the pace of the habit that earned
+		 * our patience are not that habit. */
+		if (l->peer_repoll_habit != 0 && gap < l->peer_repoll_habit / 2u) {
+			l->peer_repoll_need = LAPM_PEER_REPOLLS;
+			l->peer_repoll_habit = 0;
+		}
+		if (gap < l->peer_repoll_gap)
+			l->peer_repoll_gap = gap;
+	}
+	if (l->peer_repolls < UINT8_MAX)
+		++l->peer_repolls;
+}
+
 static void lapm_rx_complete(void *framer, frame_t *f)
 {
 	struct lapm_state *l = framer;
@@ -1789,9 +1846,15 @@ static void lapm_rx_complete(void *framer, frame_t *f)
 	}
 	/* V.42 (2002) 8.3.2.1 permits valid I/S traffic after a lost UA.
 	 * Validate it before completing SABME, and never bypass pending XID. */
+	bool unanswered_sabme = type != FRAME_U && l->state == LAPM_ESTAB;
 	if (type != FRAME_U && l->state == LAPM_ESTAB &&
 	    (xid_pending(l) || !complete_link_establishment(l)))
 		return;
+	if (unanswered_sabme)
+		modem_diag(l->modem, "lapm-up ua=none by=%s",
+			type == FRAME_I ? "information" :
+			!RX_IS_COMMAND(f) ? "response" :
+			FRAME_S_PF(f) ? "poll" : "command");
 	/* Valid numbered traffic proves the peer has left establishment. This
 	 * history must survive sequence wrap and physical retraining. */
 	if (type != FRAME_U) {
@@ -1821,6 +1884,15 @@ static void lapm_rx_complete(void *framer, frame_t *f)
 		    !l->peer_busy) {
 			l->peer_noack = true;
 			l->peer_noack_sample = m->count;
+			/* While we are busy the peer has to ask, and with
+			 * information of ours outstanding T401 asks for us. */
+			if (!l->busy && l->vs == l->va)
+				note_peer_repoll(l, unanswered_sabme);
+			else
+				l->peer_repolls = 0;
+		} else {
+			/* Anything else numbered ends the run of bare polls. */
+			l->peer_repolls = 0;
 		}
 	}
 	LAPM_PRINT_FRAME("rx",RX_IS_COMMAND(f),f,f->count);
@@ -1929,6 +2001,11 @@ static void reset_lapm_link(struct lapm_state *l)
 	l->retrain_poll = 0;
 	l->peer_probe = false;
 	l->probe_polls_out = l->probe_finals_late = 0;
+	l->peer_probe_repolled = false;
+	l->peer_repoll_owed = false;
+	l->peer_repolls = 0;
+	l->peer_repoll_need = LAPM_PEER_REPOLLS;
+	l->peer_repoll_habit = 0;
 	l->accept_sabme_retry = false;
 	l->initial_sabme_retries = 0;
 	l->initial_sabme_sample = 0;
@@ -2334,6 +2411,13 @@ int modem_ec_resume_after_retrain(struct modem *m,
 	 * asks again when information is outstanding. */
 	l->peer_probe = false;
 	l->probe_polls_out = l->probe_finals_late = 0;
+	/* Polls counted on the line as it was say nothing of this one, and
+	 * neither does the patience a peer earned on it. */
+	l->peer_probe_repolled = false;
+	l->peer_repoll_owed = false;
+	l->peer_repolls = 0;
+	l->peer_repoll_need = LAPM_PEER_REPOLLS;
+	l->peer_repoll_habit = 0;
 	/* V.42 7.10.2/7.11 also suspend and resume protocol establishment.
 	 * Keep XID/SABME, compression selection and T401 progress; an unfinished
 	 * wire frame is recovered by the existing retransmission procedure. */
@@ -2428,6 +2512,12 @@ bool modem_ec_probe_peer(struct modem *m, uint16_t round_trip_samples)
 	if (ms < LAPM_PEER_PROBE_MIN_MS)
 		ms = LAPM_PEER_PROBE_MIN_MS;
 	l->peer_probe = true;
+	/* Begun again at once, a probe the peer's polls asked for is still
+	 * that probe; any other start is a probe of the caller's own. */
+	l->peer_probe_repolled = l->peer_repoll_owed &&
+		m->count - l->peer_repoll_owed_sample <=
+			LAPM_PEER_REPOLL_REISSUE_MS * (MODEM_RATE / 1000);
+	l->peer_repoll_owed = false;
 	l->peer_probe_sample = m->count;
 	l->peer_probe_samples = ms * (MODEM_RATE / 1000);
 	l->peer_probe_finals = l->finals;
@@ -2440,6 +2530,72 @@ bool modem_ec_probe_peer(struct modem *m, uint16_t round_trip_samples)
 	modem_diag(m, "peer-probe start window_ms=%u verdict_ms=%u %s", ms,
 		ms + ms / 2, state);
 	return true;
+}
+
+bool modem_ec_probe_repolling_peer(struct modem *m, uint16_t round_trip_samples)
+{
+	if (m == NULL || !m->cfg.ec || m->get_bits != modem_hdlc_get_bits ||
+	    m->put_bits != modem_hdlc_put_bits)
+		return false;
+	struct lapm_state *l = &m->ec.lapm;
+	/* Our Final needs half the round trip and a poll sent after reading it
+	 * the other half. Polls count only with nothing of ours outstanding,
+	 * so no information frame is in the Final's way: it takes the time of
+	 * a supervisory frame and of one more that was already going out.
+	 * Each poll is measured against this as it arrives. */
+	uint64_t apart = (uint64_t)round_trip_samples +
+		(2u * (uint64_t)frame_ms(1, m->tx_rate) +
+		 LAPM_PEER_REPOLL_MARGIN_MS) * (MODEM_RATE / 1000);
+	l->peer_repoll_apart = apart < UINT32_MAX ? (uint32_t)apart : UINT32_MAX - 1u;
+	if (l->state != LAPM_DATA || l->peer_repoll_need == 0 ||
+	    l->peer_repolls < l->peer_repoll_need)
+		return false;
+	/* The latest poll is the evidence: once it has aged a second without
+	 * a probe starting, wait for the next one. */
+	if (m->count - l->peer_repoll_sample > MODEM_RATE)
+		return false;
+	/* Information we have sent since has T401 to ask for it, and a probe
+	 * would hold the window just begun. */
+	if (l->vs != l->va)
+		return false;
+	bool lone = l->peer_repoll_gap == UINT32_MAX;
+	/* Our frames have grown since the run was measured: measure again. */
+	if (!lone && l->peer_repoll_gap < l->peer_repoll_apart) {
+		l->peer_repolls = 1;
+		l->peer_repoll_gap = UINT32_MAX;
+		return false;
+	}
+	unsigned polls = l->peer_repolls;
+	uint32_t gap = l->peer_repoll_gap;
+	if (!modem_ec_probe_peer(m, round_trip_samples))
+		return false;
+	l->peer_probe_repolled = true;
+	l->peer_probe_gap = gap;
+	l->peer_repolls = 0;
+	/* Why the probe above began: the one poll that came in place of UA,
+	 * or polls counted and the least time between two. */
+	if (lone)
+		modem_diag(m, "peer-repoll ua=none need=%u",
+			(unsigned)l->peer_repoll_need);
+	else
+		modem_diag(m, "peer-repoll polls=%u gap_ms=%u need=%u", polls,
+			(unsigned)((uint64_t)gap * 1000u / MODEM_RATE),
+			(unsigned)l->peer_repoll_need);
+	return true;
+}
+
+bool modem_ec_cancel_repoll_probe(struct modem *m)
+{
+	if (m == NULL || !m->cfg.ec || !m->ec.lapm.peer_probe ||
+	    !m->ec.lapm.peer_probe_repolled)
+		return false;
+	struct lapm_state *l = &m->ec.lapm;
+	/* A Final that has already come is the answer: leave the verdict. */
+	if ((int32_t)(l->finals - l->peer_probe_finals) > 0)
+		return false;
+	l->peer_probe_repolled = false;
+	l->peer_repolls = 0;
+	return modem_ec_cancel_peer_probe(m);
 }
 
 void modem_ec_renew_recovery(struct modem *m)
@@ -2507,6 +2663,15 @@ bool modem_ec_take_peer_probe(struct modem *m)
 	unsigned int ms = (unsigned int)(elapsed * 1000u / MODEM_RATE);
 	if ((int32_t)(l->finals - l->peer_probe_finals) > 0) {
 		l->peer_probe = false;
+		/* It reads us and polls all the same: ask less often, of a
+		 * peer that polls at this pace. A lone poll in place of UA is
+		 * no habit. */
+		if (l->peer_probe_repolled && l->peer_probe_gap != UINT32_MAX) {
+			if (l->peer_repoll_need < LAPM_PEER_REPOLLS_MAX)
+				l->peer_repoll_need = (u8)(l->peer_repoll_need * 2u);
+			l->peer_repoll_habit = l->peer_probe_gap;
+		}
+		l->peer_probe_repolled = false;
 		modem_diag(m, "peer-probe heard ms=%u polls=%u", ms,
 			(unsigned)l->peer_probe_polls);
 		return false;
@@ -2514,6 +2679,7 @@ bool modem_ec_take_peer_probe(struct modem *m)
 	if (m->get_bits != modem_hdlc_get_bits || m->put_bits != modem_hdlc_put_bits ||
 	    l->state != LAPM_DATA || l->stalled_retrain || l->busy || l->peer_busy) {
 		l->peer_probe = false;
+		l->peer_probe_repolled = false;
 		modem_diag(m, "peer-probe dropped ms=%u", ms);
 		return false;
 	}
@@ -2525,6 +2691,7 @@ bool modem_ec_take_peer_probe(struct modem *m)
 	if (elapsed < l->peer_probe_samples + l->peer_probe_samples / 2)
 		return false;
 	l->peer_probe = false;
+	l->peer_probe_repolled = false;
 	++m->diag.probe_silent;
 	/* The resumed link then sends a fresh counted poll, as after LAPM's
 	 * own recovery, and LAPM does not ask for a second retrain meanwhile. */
@@ -2541,6 +2708,12 @@ bool modem_ec_cancel_peer_probe(struct modem *m)
 	if (m == NULL || !m->cfg.ec || !m->ec.lapm.peer_probe)
 		return false;
 	m->ec.lapm.peer_probe = false;
+	/* What it was for goes with it, to come back only with a probe begun
+	 * again at once: left on, the mark would pass to whatever probe came
+	 * next, for whatever reason. */
+	m->ec.lapm.peer_repoll_owed = m->ec.lapm.peer_probe_repolled;
+	m->ec.lapm.peer_repoll_owed_sample = m->count;
+	m->ec.lapm.peer_probe_repolled = false;
 	modem_diag(m, "peer-probe cancelled ms=%u",
 		(unsigned int)((m->count - m->ec.lapm.peer_probe_sample) * 1000u / MODEM_RATE));
 	return true;

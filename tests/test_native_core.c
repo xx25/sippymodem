@@ -7043,6 +7043,351 @@ static bool test_lapm_initial_sabme_progress(void)
 	return true;
 }
 
+/* Empty the control ring as HDLC would, noting our Finals and polls. */
+static void drain_lapm_control(struct modem *m, unsigned *finals, unsigned *polls)
+{
+	struct lapm_state *l = &m->ec.lapm;
+	frame_t *outgoing;
+
+	while ((outgoing = m->packer.hdlc.get_tx_frame(l)) != NULL) {
+		if (outgoing->size == 3 && outgoing->buf[1] == 1 && (outgoing->buf[2] & 1)) {
+			if (outgoing->buf[0] == l->rsp_addr)
+				++*finals;
+			else
+				++*polls;
+		}
+		m->packer.hdlc.tx_complete(l, outgoing);
+	}
+}
+
+/* An originator with its SABME out, or connected by the peer's UA. */
+static struct modem *create_repoll_link(struct modem_driver *driver, bool connected)
+{
+	struct modem *m = create_compat_modem(driver, driver->name);
+	uint8_t wire[LAPM_V44_MAX_XID_SIZE + 2];
+	frame_t incoming = { .buf = wire };
+	frame_t *outgoing;
+	bool ready = false;
+
+	if (m == NULL)
+		return NULL;
+	m->caller = 1;
+	m->cfg.ec = 1;
+	m->cfg.comp = 0;
+	if (modem_ec_init(m) != 0) {
+		modem_delete(m);
+		return NULL;
+	}
+	modem_hdlc_start(m);
+	modem_ec_start(m);
+	m->get_bits = modem_hdlc_get_bits;
+	m->put_bits = modem_hdlc_put_bits;
+	m->state = 4;
+	m->tx_rate = 33600;
+	m->rx_rate = 19200;
+	m->count = 20 * MODEM_RATE;
+	struct lapm_state *l = &m->ec.lapm;
+	/* The flag preamble is out: XID, which the peer accepts as offered,
+	 * then SABME. */
+	if (m->packer.hdlc.tx_preamble_complete != NULL) {
+		m->packer.hdlc.tx_preamble_complete(m);
+		outgoing = m->packer.hdlc.get_tx_frame(l);
+		if (outgoing != NULL && outgoing->size >= 2 &&
+		    (size_t)outgoing->size <= sizeof(wire) && outgoing->buf[1] == 0xaf) {
+			memcpy(wire, outgoing->buf, (size_t)outgoing->size);
+			incoming.count = outgoing->size;
+			m->packer.hdlc.tx_complete(l, outgoing);
+			m->packer.hdlc.rx_complete(l, &incoming);
+			outgoing = m->packer.hdlc.get_tx_frame(l);
+			ready = outgoing != NULL && outgoing->size == 2 &&
+				outgoing->buf[1] == 0x7f && l->state == 1;
+			if (outgoing != NULL)
+				m->packer.hdlc.tx_complete(l, outgoing);
+		}
+	}
+	if (ready && connected) {
+		wire[0] = l->cmd_addr;
+		wire[1] = 0x73;
+		incoming.count = 2;
+		m->packer.hdlc.rx_complete(l, &incoming);
+		ready = l->state == 2 && m->state == 5;
+	}
+	if (!ready) {
+		modem_ec_exit(m);
+		modem_delete(m);
+		return NULL;
+	}
+	return m;
+}
+
+/* The peer's status enquiry: RR command, P=1, acknowledging nothing new. */
+static void receive_peer_poll(struct modem *m)
+{
+	struct lapm_state *l = &m->ec.lapm;
+	uint8_t wire[] = { l->rsp_addr, 1, (uint8_t)(l->va << 1 | 1) };
+	frame_t incoming = { .buf = wire, .count = sizeof wire };
+
+	m->packer.hdlc.rx_complete(l, &incoming);
+}
+
+/* A peer that goes on polling although every poll is answered does not read
+ * us. Its polls restart T403, so LAPM never asks of its own accord: a call
+ * recorded on 2026-12-19 answered eleven such polls in seventeen seconds, the
+ * first eight of them 1.5 s apart and the very first all the answer its SABME
+ * ever got. */
+static bool test_lapm_peer_repolls(void)
+{
+	struct modem_driver driver = {
+		.name = "LAPM repeated peer poll", .start = unused_start,
+		.stop = unused_stop, .ioctl = unused_control,
+	};
+	enum { ROUND_TRIP = 5504, POLL_SPACING = MODEM_RATE * 3 / 2 };
+	unsigned finals = 0, polls = 0;
+
+	/* The recorded case: no UA, a poll instead, and no Final to ours. */
+	struct modem *m = create_repoll_link(&driver, false);
+	CHECK(m != NULL, "repoll link allocation failed");
+	struct lapm_state *l = &m->ec.lapm;
+	CHECK(!modem_ec_probe_repolling_peer(m, ROUND_TRIP),
+	      "a SABME still waiting for its answer started a probe");
+	m->count += MODEM_RATE * 3 / 2;
+	receive_peer_poll(m);
+	CHECK(l->state == 2 && m->state == 5,
+	      "a poll after SABME did not complete establishment (V.42 8.3.2.1)");
+	CHECK(modem_ec_probe_repolling_peer(m, ROUND_TRIP) && l->peer_probe &&
+	      !modem_ec_probe_repolling_peer(m, ROUND_TRIP),
+	      "a poll in place of UA did not start exactly one probe");
+	drain_lapm_control(m, &finals, &polls);
+	CHECK(finals == 1 && polls == 1,
+	      "the poll was not answered and the peer asked: finals=%u polls=%u", finals, polls);
+	/* The peer goes on polling and never answers: silent after a window
+	 * and a half, and each of its polls still gets its Final. */
+	bool silent = false;
+	unsigned long start = m->count;
+	for (unsigned block = 0; block < 4u * MODEM_RATE / 160u && !silent; ++block) {
+		m->count += 160;
+		if ((m->count - start) % POLL_SPACING < 160)
+			receive_peer_poll(m);
+		(void)modem_ec_probe_repolling_peer(m, ROUND_TRIP);
+		silent = modem_ec_take_peer_probe(m);
+		drain_lapm_control(m, &finals, &polls);
+	}
+	CHECK(silent && l->stalled_retrain && m->diag.probes == 1 && m->diag.probe_silent == 1,
+	      "an unanswered probe did not find the peer silent: probes=%u silent=%u",
+	      m->diag.probes, m->diag.probe_silent);
+	CHECK(polls == 2 && finals >= 2 && m->count - start <= 3u * MODEM_RATE,
+	      "the probe did not poll twice within three seconds: polls=%u finals=%u samples=%lu",
+	      polls, finals, m->count - start);
+	modem_ec_exit(m);
+	modem_delete(m);
+
+	/* The same start, and this peer answers the probe: its UA was lost and
+	 * it reads us. One poll in place of UA is no habit to be patient with. */
+	m = create_repoll_link(&driver, false);
+	CHECK(m != NULL, "lost-UA link allocation failed");
+	l = &m->ec.lapm;
+	finals = polls = 0;
+	m->count += MODEM_RATE * 3 / 2;
+	receive_peer_poll(m);
+	CHECK(modem_ec_probe_repolling_peer(m, ROUND_TRIP) && l->peer_probe_repolled,
+	      "a poll in place of UA did not start a probe");
+	drain_lapm_control(m, &finals, &polls);
+	{
+		uint8_t wire[] = { l->cmd_addr, 1, (uint8_t)(l->vs << 1 | 1) };
+		frame_t incoming = { .buf = wire, .count = sizeof wire };
+		m->count += ROUND_TRIP;
+		m->packer.hdlc.rx_complete(l, &incoming);
+	}
+	CHECK(!modem_ec_take_peer_probe(m) && !l->peer_probe && l->peer_repoll_need == 2 &&
+	      l->peer_repoll_habit == 0,
+	      "an answered poll in place of UA was taken for a habit: need=%u",
+	      (unsigned)l->peer_repoll_need);
+	modem_ec_exit(m);
+	modem_delete(m);
+
+	/* A connected link. One poll is an ordinary enquiry; the second, long
+	 * enough after our Final, starts the probe. */
+	m = create_repoll_link(&driver, true);
+	CHECK(m != NULL, "connected repoll link allocation failed");
+	l = &m->ec.lapm;
+	finals = polls = 0;
+	receive_peer_poll(m);
+	CHECK(!modem_ec_probe_repolling_peer(m, ROUND_TRIP), "a single poll started a probe");
+	/* Too soon for our Final to have been read first: no evidence. */
+	m->count += ROUND_TRIP;
+	receive_peer_poll(m);
+	CHECK(!modem_ec_probe_repolling_peer(m, ROUND_TRIP),
+	      "a poll that crossed our Final started a probe");
+	/* It shows nothing either way, and the run starts over with it. */
+	CHECK(l->peer_repolls == 1, "a crossed poll left a run of %u", (unsigned)l->peer_repolls);
+	/* While we are busy the peer has to ask; with information of ours
+	 * outstanding T401 asks for us. Neither poll is evidence. */
+	m->count += POLL_SPACING;
+	l->busy = true;
+	receive_peer_poll(m);
+	l->busy = false;
+	CHECK(l->peer_repolls == 0 && !modem_ec_probe_repolling_peer(m, ROUND_TRIP),
+	      "a poll of our busy condition was counted");
+	receive_peer_poll(m);
+	m->count += POLL_SPACING;
+	++l->vs;
+	receive_peer_poll(m);
+	CHECK(l->peer_repolls == 0 && !modem_ec_probe_repolling_peer(m, ROUND_TRIP),
+	      "a poll with our information outstanding was counted");
+	--l->vs;
+	receive_peer_poll(m);
+	CHECK(l->peer_repolls == 1, "the run did not start again: %u", (unsigned)l->peer_repolls);
+	/* Anything else numbered from the peer ends the run. */
+	{
+		uint8_t wire[] = { l->rsp_addr, 0, 0, 'x' };
+		frame_t incoming = { .buf = wire, .count = sizeof wire };
+		m->put_chars = scripted_lapm_sink;
+		memset(&lapm_sink, 0, sizeof(lapm_sink));
+		lapm_sink.result = 1;
+		m->packer.hdlc.rx_complete(l, &incoming);
+		CHECK(l->peer_repolls == 0 && l->vr == 1, "peer information did not end the run of polls");
+	}
+	drain_lapm_control(m, &finals, &polls);
+	receive_peer_poll(m);
+	m->count += POLL_SPACING;
+	CHECK(!modem_ec_probe_repolling_peer(m, ROUND_TRIP), "one poll after information started a probe");
+	receive_peer_poll(m);
+	/* Evidence a second old is stale: the next poll renews it. */
+	m->count += MODEM_RATE + 160;
+	CHECK(!modem_ec_probe_repolling_peer(m, ROUND_TRIP), "stale polls started a probe");
+	m->count += POLL_SPACING - MODEM_RATE - 160;
+	receive_peer_poll(m);
+	CHECK(modem_ec_probe_repolling_peer(m, ROUND_TRIP) && l->peer_probe && l->peer_probe_repolled,
+	      "repeated polls did not start a probe");
+	drain_lapm_control(m, &finals, &polls);
+	CHECK(polls == 1, "the probe queued %u polls", polls);
+	/* This peer reads us: its Final ends the probe, and it takes twice
+	 * the polls before we ask again. */
+	{
+		uint8_t wire[] = { l->cmd_addr, 1, (uint8_t)(l->vs << 1 | 1) };
+		frame_t incoming = { .buf = wire, .count = sizeof wire };
+		m->count += ROUND_TRIP;
+		m->packer.hdlc.rx_complete(l, &incoming);
+	}
+	/* Our receiver going deaf now must not undo an answer already in. */
+	CHECK(!modem_ec_cancel_repoll_probe(m) && l->peer_probe,
+	      "a probe that had its answer was dropped");
+	CHECK(!modem_ec_take_peer_probe(m) && !l->peer_probe && !l->stalled_retrain &&
+	      !l->peer_probe_repolled &&
+	      l->peer_repoll_need == 4 && l->peer_repoll_habit == POLL_SPACING &&
+	      m->diag.probe_silent == 0,
+	      "an answered probe was not taken as heard: need=%u habit=%u",
+	      (unsigned)l->peer_repoll_need, (unsigned)l->peer_repoll_habit);
+	/* Four polls at the pace it kept while it read us, and we ask again:
+	 * a peer gone deaf at an unchanged pace retries five times and more
+	 * before it gives the link up, so our patience may not grow past
+	 * this. */
+	for (unsigned poll = 1; poll <= 4; ++poll) {
+		m->count += POLL_SPACING;
+		receive_peer_poll(m);
+		CHECK(modem_ec_probe_repolling_peer(m, ROUND_TRIP) == (poll == 4),
+		      "a habitual poller was asked again after %u polls", poll);
+		drain_lapm_control(m, &finals, &polls);
+	}
+	CHECK(m->diag.probes == 2, "probes=%u", m->diag.probes);
+	/* A guard that drops the probe and begins it again has the same probe:
+	 * it is still the one the polls asked for. */
+	CHECK(modem_ec_cancel_peer_probe(m) && !l->peer_probe_repolled &&
+	      modem_ec_probe_peer(m, ROUND_TRIP) && l->peer_probe && l->peer_probe_repolled,
+	      "a probe begun again lost its origin");
+	drain_lapm_control(m, &finals, &polls);
+	/* Our receiver stops reading the line: Finals lost on us say nothing
+	 * of the peer, and that probe is dropped. One the datapump started
+	 * for its own reasons is not this function's to drop. */
+	CHECK(modem_ec_cancel_repoll_probe(m) && !l->peer_probe &&
+	      !l->peer_probe_repolled && l->peer_repolls == 0 &&
+	      !modem_ec_cancel_repoll_probe(m),
+	      "a probe begun by polls was not dropped once");
+	m->count += 3u * MODEM_RATE;
+	CHECK(!modem_ec_take_peer_probe(m) && modem_ec_probe_peer(m, ROUND_TRIP) &&
+	      l->peer_probe && !l->peer_probe_repolled &&
+	      !modem_ec_cancel_repoll_probe(m) && l->peer_probe &&
+	      modem_ec_cancel_peer_probe(m),
+	      "a probe of another origin was dropped with the polls' one");
+	drain_lapm_control(m, &finals, &polls);
+	/* A retrain voids the run and the probe; the count starts afresh, and
+	 * so does our patience. */
+	CHECK(modem_ec_resume_after_retrain(m, MODEM_REFRAME_BOTH) == 0 &&
+	      !l->peer_probe && l->peer_repolls == 0 && l->peer_repoll_need == 2 &&
+	      l->peer_repoll_habit == 0,
+	      "a retrain kept polls counted on the old line: need=%u",
+	      (unsigned)l->peer_repoll_need);
+	modem_ec_exit(m);
+	modem_delete(m);
+
+	/* A poll that crossed our Final does not spoil the polls after it:
+	 * measured from it, the next one is evidence again. */
+	m = create_repoll_link(&driver, true);
+	CHECK(m != NULL, "third repoll link allocation failed");
+	l = &m->ec.lapm;
+	finals = polls = 0;
+	receive_peer_poll(m);
+	(void)modem_ec_probe_repolling_peer(m, ROUND_TRIP);
+	m->count += ROUND_TRIP;
+	receive_peer_poll(m);
+	CHECK(!modem_ec_probe_repolling_peer(m, ROUND_TRIP), "a crossed poll started a probe");
+	m->count += POLL_SPACING;
+	receive_peer_poll(m);
+	CHECK(modem_ec_probe_repolling_peer(m, ROUND_TRIP) && l->peer_probe_repolled,
+	      "one crossed poll kept a polling peer from being asked");
+	drain_lapm_control(m, &finals, &polls);
+	/* This peer polls an idle link every six seconds and reads us: however
+	 * often it answers, four polls are the most before we ask again. */
+	enum { HABIT = 6 * MODEM_RATE };
+	for (unsigned round = 0; round < 2; ++round) {
+		uint8_t wire[] = { l->cmd_addr, 1, (uint8_t)(l->vs << 1 | 1) };
+		frame_t incoming = { .buf = wire, .count = sizeof wire };
+
+		m->count += ROUND_TRIP;
+		m->packer.hdlc.rx_complete(l, &incoming);
+		CHECK(!modem_ec_take_peer_probe(m) && !l->peer_probe &&
+		      l->peer_repoll_need == 4,
+		      "round %u: answered probe left need=%u", round,
+		      (unsigned)l->peer_repoll_need);
+		if (round)
+			break;
+		for (unsigned poll = 1; poll <= 4; ++poll) {
+			m->count += HABIT;
+			receive_peer_poll(m);
+			CHECK(modem_ec_probe_repolling_peer(m, ROUND_TRIP) == (poll == 4),
+			      "the six-second poller was asked after %u polls", poll);
+			drain_lapm_control(m, &finals, &polls);
+		}
+	}
+	CHECK(l->peer_repoll_habit == HABIT, "habit=%u", (unsigned)l->peer_repoll_habit);
+	/* Then it stops reading us and retries every second and a half, five
+	 * times before it gives the link up. That is not its habit: the second
+	 * such poll is enough. */
+	m->count += HABIT;
+	receive_peer_poll(m);
+	CHECK(!modem_ec_probe_repolling_peer(m, ROUND_TRIP), "one more habitual poll started a probe");
+	drain_lapm_control(m, &finals, &polls);
+	m->count += POLL_SPACING;
+	receive_peer_poll(m);
+	CHECK(modem_ec_probe_repolling_peer(m, ROUND_TRIP) && l->peer_probe_repolled &&
+	      l->peer_repoll_need == 2,
+	      "a habitual poller gone deaf was not asked at its first retry: need=%u run=%u",
+	      (unsigned)l->peer_repoll_need, (unsigned)l->peer_repolls);
+	drain_lapm_control(m, &finals, &polls);
+	/* A guard drops that probe and nobody begins it again. The probe the
+	 * datapump starts seconds later, for a reason of its own, is not the
+	 * polls' probe. */
+	CHECK(modem_ec_cancel_peer_probe(m) && !l->peer_probe_repolled, "guard cancel");
+	m->count += 3u * MODEM_RATE;
+	(void)modem_ec_take_peer_probe(m);
+	CHECK(modem_ec_probe_peer(m, ROUND_TRIP) && l->peer_probe && !l->peer_probe_repolled,
+	      "a later probe inherited a dropped probe's origin");
+	modem_ec_exit(m);
+	modem_delete(m);
+	memset(&lapm_sink, 0, sizeof(lapm_sink));
+	return true;
+}
+
 static bool test_lapm_initial_sabme_deadline(void)
 {
 	struct modem_driver driver = {
@@ -13482,6 +13827,7 @@ int main(void)
 		{ "LAPM connected SABME", test_lapm_connected_sabme },
 		{ "LAPM initial SABME progress", test_lapm_initial_sabme_progress },
 		{ "LAPM initial SABME deadline", test_lapm_initial_sabme_deadline },
+		{ "LAPM repeated peer poll", test_lapm_peer_repolls },
 		{ "LAPM unnumbered response states", test_lapm_unnumbered_responses },
 		{ "LAPM disconnected DISC response", test_lapm_disconnected_disc },
 		{ "LAPM orderly release discards stream work", test_lapm_orderly_release },

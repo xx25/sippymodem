@@ -304,6 +304,30 @@ struct lapm_state {
          * two windows after the last poll, probe_poll_sample. */
         bool peer_probe;
         u8 peer_probe_polls, probe_polls_out, probe_finals_late;
+        /* Status enquiries of a ready peer in a row, each acknowledging
+         * nothing new, with no other numbered frame of the peer between
+         * them and nothing of ours outstanding: a peer in timer recovery
+         * that our Finals do not reach asks like this. Each restarts T403,
+         * so no timer of ours would ever ask whether it reads us. A poll
+         * sent before our Final to the one before could have arrived
+         * (peer_repoll_apart, kept up by the datapump) says nothing and
+         * starts the run again. peer_repoll_gap is the shortest time
+         * between two of the run and peer_repoll_need the run that calls
+         * for asking. It doubles once when the peer answers, so one that
+         * polls an idle link as a habit is asked less often, and falls back when
+         * polls come at less than half that habit's pace
+         * (peer_repoll_habit), or the line is trained again: a peer that
+         * polled every six seconds and now every second and a half has
+         * lost us. peer_probe_repolled marks the probe such a run started,
+         * until its verdict; a guard that drops the probe takes the mark
+         * off into peer_repoll_owed, and a probe begun again within two
+         * seconds gets it back. peer_probe_gap is that run's pace. See
+         * modem_ec_probe_repolling_peer. */
+        bool peer_probe_repolled, peer_repoll_owed;
+        u8 peer_repolls, peer_repoll_need;
+        unsigned long peer_repoll_sample, peer_repoll_owed_sample;
+        uint32_t peer_repoll_gap, peer_repoll_apart, peer_repoll_habit;
+        uint32_t peer_probe_gap;
         unsigned long peer_probe_sample, probe_hold_since, probe_poll_sample;
         uint32_t peer_probe_samples;
         uint32_t finals, peer_probe_finals;
@@ -814,6 +838,20 @@ extern bool modem_ec_transmit_idle(const struct modem *m);
  * recovery is under way, either side is flow controlled, or the poll cannot
  * be queued. */
 extern bool modem_ec_probe_peer(struct modem *m, uint16_t round_trip_samples);
+/* The peer keeps repeating a status enquiry that our Final should have
+ * ended: it has polled peer_repoll_need times in a row, acknowledging nothing
+ * new, each poll long enough after the one before for our Final to have
+ * arrived first (a round trip, two supervisory frames and a margin), and has shown
+ * nothing else in between. Or its poll was all the answer our SABME got. That
+ * is a peer whose own direction works and that does not read ours; its polls
+ * keep restarting T403, so LAPM alone never asks. Call once per media block:
+ * starts a probe as modem_ec_probe_peer does and returns true once, when it
+ * has; false while the evidence is short or stale, or the probe cannot start. */
+extern bool modem_ec_probe_repolling_peer(struct modem *m, uint16_t round_trip_samples);
+/* Our receiver stopped reading the line while a probe such a run started was
+ * waiting: Finals lost on us say nothing of the peer. Drops that probe, and
+ * no other; the peer's next polls start a new run. True if one was dropped. */
+extern bool modem_ec_cancel_repoll_probe(struct modem *m);
 /* Call once per media block. Polls a second time halfway through a probe;
  * true once, when neither poll drew a Final: the peer no longer hears us.
  * The verdict claims LAPM's physical-recovery allowance, as its own
