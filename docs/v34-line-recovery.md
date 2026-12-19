@@ -158,6 +158,23 @@ Above 2400 bit/s four adjacent flags are needed to take the peer as already
 in the protocol phase; two turn up in the random bits of a disturbed line
 about every two seconds at 33 600 bit/s. Up to 2400 bit/s two are kept.
 
+## The first data bits
+
+`b1 errors=<wrong>/<bits> head= rest= qualified=yes|no [source=stalled]` is
+written when the peer's first data-mode frames have been judged. They are
+B1, scrambled ones, and a start-up with more than one bit in eight wrong is
+not taken: the whole training follows.
+
+`source=stalled` marks the one exception. A USR Courier sends 32 correct
+bits and then repeats a 128-bit stretch of its transmit buffer until its own
+data source starts, which is about when our B1 reaches it. On a long round
+trip that is its whole B1: some 40% of the bits are "wrong" although the
+decisions are clean. A B1 that opens with at least 24 ones and from then on
+only repeats itself with that period is accepted, and the repeating frames
+after it are delivered as marks. Seen on every call to one such modem from
+London in December 2026; before the exception each of those calls spent a
+whole training on it, and the peer sometimes hung up instead.
+
 ## Open points
 
 - A timing loop frozen by the quality supervisor stays frozen through a

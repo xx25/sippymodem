@@ -732,6 +732,320 @@ static bool test_b1_qualification(void)
 	return true;
 }
 
+/* What a transmitter with a stalled data source puts on the line: B1's first
+ * 32 scrambled ones and then its 128-bit buffer again and again. */
+struct stalled_line {
+	uint8_t ring[V34_B1_STALL_PERIOD_BITS];
+	uint32_t position;
+};
+
+static bool stalled_line_init(
+	struct stalled_line *line, enum v34_station_role role)
+{
+	struct v34_scrambler scrambler;
+	uint8_t ones[32];
+
+	memset(line, 0, sizeof(*line));
+	memset(ones, 1, sizeof(ones));
+	generate_primary_bits(line->ring + sizeof(ones),
+		(uint8_t)(sizeof(line->ring) - sizeof(ones)), 0x5eed);
+	return v34_transmit_scrambler_init(&scrambler, role) == V34_FRAMING_OK &&
+	       v34_scramble_unpacked_bits(&scrambler, ones, sizeof(ones),
+		       line->ring) == V34_FRAMING_OK;
+}
+
+/* Send one mapping frame with the given bits on the line. The model
+ * descrambler runs in step with the fixture's scrambler and so yields the
+ * data bits that scramble to them. A null line sends fresh random bits. */
+static bool transmit_line(
+	struct fixture *fixture, struct v34_scrambler *model,
+	struct stalled_line *line, uint32_t seed, struct packet *packet)
+{
+	uint8_t bits[V34_MAX_MAPPING_FRAME_BITS];
+
+	if (!prepare_packet(fixture, packet))
+		return false;
+	if (line != NULL)
+		for (uint8_t index = 0; index < packet->frame.primary_bits; ++index)
+			bits[index] = line->ring[line->position++ %
+						 V34_B1_STALL_PERIOD_BITS];
+	else
+		generate_primary_bits(bits, packet->frame.primary_bits, seed);
+	packet->auxiliary = 1u;
+	return v34_descramble_unpacked_bits(model, bits,
+		       packet->frame.primary_bits, packet->primary) ==
+		       V34_FRAMING_OK &&
+	       transmit_packet(fixture, packet);
+}
+
+static bool primary_is_marks(const struct v34_received_mapping_frame *received)
+{
+	for (uint8_t index = 0; index < received->primary_bit_count; ++index)
+		if (received->primary_bits[index] != 1u)
+			return false;
+	return true;
+}
+
+/* Receive one B1 under the given line: stalled from `stall_from` primary
+ * bits on when a line is given, fresh random bits before that and without. */
+static bool receive_b1_line(
+	struct fixture *fixture, struct v34_scrambler *model,
+	struct stalled_line *line, bool lead, uint32_t derail_after)
+{
+	struct packet packet;
+	struct v34_received_mapping_frame received;
+	uint32_t sent = 0u;
+
+	if (!lead)
+		line->ring[3] ^= 1u;
+	while (fixture->receiver.b1_active) {
+		bool derailed = sent >= derail_after;
+		enum v34_data_receive_result result;
+
+		if (!transmit_line(fixture, model, derailed ? NULL : line,
+			    0x1234u + sent, &packet))
+			return false;
+		sent += packet.frame.primary_bits;
+		result = v34_data_receiver_receive_mapping_frame(
+			&fixture->receiver, packet.decided, &received);
+		if (result != V34_DATA_RECEIVE_B1_IN_PROGRESS &&
+		    result != V34_DATA_RECEIVE_B1_COMPLETE)
+			return false;
+	}
+	return true;
+}
+
+static bool test_b1_stalled_source(void)
+{
+	for (size_t index = 0; index < ARRAY_LENGTH(CONFIGURATIONS); ++index) {
+		const struct configuration *configuration = &CONFIGURATIONS[index];
+		struct fixture fixture;
+		struct v34_scrambler model;
+		struct stalled_line line;
+		struct packet packet;
+		struct v34_received_mapping_frame received;
+		struct v34_b1_report report;
+		bool judged;
+
+		/* The whole B1 is the buffer, as with a long round trip. */
+		CHECK(initialize_fixture(&fixture, configuration) &&
+		      v34_transmit_scrambler_init(&model,
+			      configuration->transmitting_role) == V34_FRAMING_OK &&
+		      stalled_line_init(&line, configuration->transmitting_role) &&
+		      receive_b1_line(&fixture, &model, &line, true, UINT32_MAX) &&
+		      v34_data_receiver_b1_report(&fixture.receiver, &report),
+		      "stalled B1 did not decode");
+		judged = fixture.receiver.b1_line_count >=
+			2u * V34_B1_STALL_PERIOD_BITS;
+		CHECK(8u * report.errors > report.bits &&
+		      fixture.receiver.b1_lead_bits >= 32u &&
+		      fixture.receiver.b1_fresh_bits == 0u,
+		      "stalled B1 fixture carried its ones");
+		if (!judged) {
+			/* Too short to show a whole repeat: nothing explains it. */
+			CHECK(!report.qualified && !report.stalled &&
+			      !v34_data_receiver_b1_is_qualified(&fixture.receiver) &&
+			      fixture.receiver.b1_stalled_frames == 0u,
+			      "short stalled B1 qualified without a repeat");
+			continue;
+		}
+		CHECK(report.qualified && report.stalled &&
+		      v34_data_receiver_b1_is_qualified(&fixture.receiver) &&
+		      fixture.receiver.b1_stall_fresh_bits == 0u &&
+		      fixture.receiver.b1_stalled_frames == V34_B1_STALL_MAX_FRAMES,
+		      "B1 of a stalled source rejected: %u/%u errors, last at %u",
+		      (unsigned)report.errors, (unsigned)report.bits,
+		      (unsigned)fixture.receiver.b1_stall_end);
+		/* The buffer goes on after B1: no data, delivered as marks. */
+		for (unsigned frame = 0; frame < 40u; ++frame) {
+			CHECK(transmit_line(&fixture, &model, &line, 0, &packet) &&
+			      v34_data_receiver_receive_mapping_frame(
+				      &fixture.receiver, packet.decided, &received) ==
+				      V34_DATA_RECEIVE_MAPPING_FRAME_READY &&
+			      primary_is_marks(&received) &&
+			      fixture.receiver.b1_stalled_frames ==
+				      V34_B1_STALL_MAX_FRAMES - frame - 1u,
+			      "repeated buffer reached the data after B1");
+		}
+		/* The source starts: from the first fresh frame data is data. */
+		for (unsigned frame = 0; frame < 4u; ++frame) {
+			CHECK(transmit_line(&fixture, &model, NULL, 77u + frame,
+				      &packet) &&
+			      v34_data_receiver_receive_mapping_frame(
+				      &fixture.receiver, packet.decided, &received) ==
+				      V34_DATA_RECEIVE_MAPPING_FRAME_READY &&
+			      received_matches(&received, &packet) &&
+			      fixture.receiver.b1_stalled_frames == 0u,
+			      "data after the stall was not delivered as sent");
+		}
+		/* A buffer repeated again later is data like any other. */
+		line.position = 0u;
+		for (unsigned frame = 0; frame < 8u; ++frame)
+			CHECK(transmit_line(&fixture, &model, &line, 0, &packet) &&
+			      v34_data_receiver_receive_mapping_frame(
+				      &fixture.receiver, packet.decided, &received) ==
+				      V34_DATA_RECEIVE_MAPPING_FRAME_READY &&
+			      received_matches(&received, &packet),
+			      "a later repeat was hidden");
+
+		/* A source that never starts is not an idle line for ever. */
+		CHECK(initialize_fixture(&fixture, configuration) &&
+		      v34_transmit_scrambler_init(&model,
+			      configuration->transmitting_role) == V34_FRAMING_OK &&
+		      stalled_line_init(&line, configuration->transmitting_role) &&
+		      receive_b1_line(&fixture, &model, &line, true, UINT32_MAX),
+		      "endless stall did not decode");
+		for (unsigned frame = 0; frame < V34_B1_STALL_MAX_FRAMES + 8u; ++frame) {
+			CHECK(transmit_line(&fixture, &model, &line, 0, &packet) &&
+			      v34_data_receiver_receive_mapping_frame(
+				      &fixture.receiver, packet.decided, &received) ==
+				      V34_DATA_RECEIVE_MAPPING_FRAME_READY &&
+			      (frame < V34_B1_STALL_MAX_FRAMES ?
+				       primary_is_marks(&received) :
+				       received_matches(&received, &packet)),
+			      "endless stall frame %u was not bounded", frame);
+		}
+
+		/* The same repeats without B1's opening ones: not in step. */
+		CHECK(initialize_fixture(&fixture, configuration) &&
+		      v34_transmit_scrambler_init(&model,
+			      configuration->transmitting_role) == V34_FRAMING_OK &&
+		      stalled_line_init(&line, configuration->transmitting_role) &&
+		      receive_b1_line(&fixture, &model, &line, false, UINT32_MAX) &&
+		      v34_data_receiver_b1_report(&fixture.receiver, &report) &&
+		      !report.qualified && !report.stalled &&
+		      fixture.receiver.b1_lead_bits < V34_B1_STALL_LEAD_BITS &&
+		      fixture.receiver.b1_stalled_frames == 0u,
+		      "repeats without the opening ones qualified");
+
+		/* The opening ones and one period, then bits that repeat nothing:
+		 * a receiver that left the line during B1. */
+		CHECK(initialize_fixture(&fixture, configuration) &&
+		      v34_transmit_scrambler_init(&model,
+			      configuration->transmitting_role) == V34_FRAMING_OK &&
+		      stalled_line_init(&line, configuration->transmitting_role) &&
+		      receive_b1_line(&fixture, &model, &line, true,
+			      V34_B1_STALL_PERIOD_BITS) &&
+		      v34_data_receiver_b1_report(&fixture.receiver, &report) &&
+		      !report.qualified && !report.stalled &&
+		      fixture.receiver.b1_lead_bits >= 32u &&
+		      fixture.receiver.b1_stalled_frames == 0u,
+		      "random bits after the opening ones qualified: %u fresh "
+		      "bits before the last of %u errors",
+		      (unsigned)fixture.receiver.b1_stall_fresh_bits,
+		      (unsigned)report.errors);
+
+		/* The opening ones, then a dead line: decisions stuck at zero
+		 * repeat themselves, but not B1's opening. */
+		CHECK(initialize_fixture(&fixture, configuration) &&
+		      v34_transmit_scrambler_init(&model,
+			      configuration->transmitting_role) == V34_FRAMING_OK &&
+		      stalled_line_init(&line, configuration->transmitting_role),
+		      "flat line fixture did not initialize");
+		memset(line.ring + V34_B1_STALL_OPEN_BITS, 0,
+		       sizeof(line.ring) - V34_B1_STALL_OPEN_BITS);
+		while (fixture.receiver.b1_active) {
+			enum v34_data_receive_result result;
+
+			CHECK(transmit_line(&fixture, &model, &line, 0, &packet),
+			      "flat line did not transmit");
+			if (line.position >= V34_B1_STALL_OPEN_BITS)
+				memset(line.ring, 0, V34_B1_STALL_OPEN_BITS);
+			result = v34_data_receiver_receive_mapping_frame(
+				&fixture.receiver, packet.decided, &received);
+			CHECK(result == V34_DATA_RECEIVE_B1_IN_PROGRESS ||
+			      result == V34_DATA_RECEIVE_B1_COMPLETE,
+			      "flat line did not decode");
+		}
+		CHECK(v34_data_receiver_b1_report(&fixture.receiver, &report) &&
+		      8u * report.errors > report.bits &&
+		      !report.qualified && !report.stalled &&
+		      !v34_data_receiver_b1_is_qualified(&fixture.receiver) &&
+		      fixture.receiver.b1_lead_bits >= V34_B1_STALL_LEAD_BITS &&
+		      (fixture.receiver.b1_line_count <
+			       V34_B1_STALL_PERIOD_BITS + V34_B1_STALL_OPEN_BITS ||
+		       8u * fixture.receiver.b1_open_fresh_bits >
+			       V34_B1_STALL_OPEN_BITS) &&
+		      fixture.receiver.b1_stalled_frames == 0u,
+		      "a line gone flat after the opening ones qualified: %u/%u "
+		      "errors, %u of the opening not repeated",
+		      (unsigned)report.errors, (unsigned)report.bits,
+		      (unsigned)fixture.receiver.b1_open_fresh_bits);
+
+		/* The source starts inside B1: the repeat, then ones to the end,
+		 * and data from the first frame after it. */
+		CHECK(initialize_fixture(&fixture, configuration) &&
+		      v34_transmit_scrambler_init(&model,
+			      configuration->transmitting_role) == V34_FRAMING_OK &&
+		      stalled_line_init(&line, configuration->transmitting_role),
+		      "partial stall fixture did not initialize");
+		for (uint32_t sent = 0u; fixture.receiver.b1_active;
+		     sent += packet.frame.primary_bits) {
+			enum v34_data_receive_result result;
+
+			CHECK(sent < 5u * V34_B1_STALL_PERIOD_BITS ?
+				      transmit_line(&fixture, &model, &line, 0, &packet) :
+				      transmit_uniform(&fixture, 1, &packet),
+			      "partial stall did not transmit");
+			result = v34_data_receiver_receive_mapping_frame(
+				&fixture.receiver, packet.decided, &received);
+			CHECK(result == V34_DATA_RECEIVE_B1_IN_PROGRESS ||
+			      result == V34_DATA_RECEIVE_B1_COMPLETE,
+			      "partial stall did not decode");
+		}
+		CHECK(v34_data_receiver_b1_report(&fixture.receiver, &report) &&
+		      8u * report.errors > report.bits &&
+		      report.qualified && report.stalled &&
+		      fixture.receiver.b1_stall_end < fixture.receiver.b1_line_count &&
+		      transmit_next(&fixture, false, false, false, 99u, &packet) &&
+		      v34_data_receiver_receive_mapping_frame(
+			      &fixture.receiver, packet.decided, &received) ==
+			      V34_DATA_RECEIVE_MAPPING_FRAME_READY &&
+		      received_matches(&received, &packet) &&
+		      fixture.receiver.b1_stalled_frames == 0u,
+		      "B1 with a source starting inside it: %u/%u errors, last at "
+		      "%u of %u, %u fresh", (unsigned)report.errors,
+		      (unsigned)report.bits, (unsigned)fixture.receiver.b1_stall_end,
+		      (unsigned)fixture.receiver.b1_line_count,
+		      (unsigned)fixture.receiver.b1_stall_fresh_bits);
+
+		/* A noisy B1: its ones with one in six wrong all the way, as
+		 * after an echo step. No repeat explains those. */
+		CHECK(initialize_fixture(&fixture, configuration),
+		      "noisy B1 fixture did not initialize");
+		for (uint32_t sent = 0u; fixture.receiver.b1_active;) {
+			enum v34_data_receive_result result;
+
+			CHECK(prepare_packet(&fixture, &packet),
+			      "noisy B1 did not prepare");
+			memset(packet.primary, 1, packet.frame.primary_bits);
+			packet.auxiliary = 1u;
+			for (uint8_t bit = 0; bit < packet.frame.primary_bits;
+			     ++bit, ++sent)
+				if (sent >= 64u && sent % 6u == 0u)
+					packet.primary[bit] = 0u;
+			CHECK(transmit_packet(&fixture, &packet), "noisy B1 did not transmit");
+			result = v34_data_receiver_receive_mapping_frame(
+				&fixture.receiver, packet.decided, &received);
+			CHECK(result == V34_DATA_RECEIVE_B1_IN_PROGRESS ||
+			      result == V34_DATA_RECEIVE_B1_COMPLETE,
+			      "noisy B1 did not decode");
+		}
+		CHECK(v34_data_receiver_b1_report(&fixture.receiver, &report) &&
+		      8u * report.errors > report.bits &&
+		      fixture.receiver.b1_lead_bits >= 32u &&
+		      !report.qualified && !report.stalled &&
+		      !v34_data_receiver_b1_is_qualified(&fixture.receiver) &&
+		      fixture.receiver.b1_stalled_frames == 0u,
+		      "noisy B1 qualified as a stall: %u/%u errors, %u fresh bits "
+		      "before the last at %u", (unsigned)report.errors,
+		      (unsigned)report.bits,
+		      (unsigned)fixture.receiver.b1_stall_fresh_bits,
+		      (unsigned)fixture.receiver.b1_stall_end);
+	}
+	return true;
+}
+
 int main(void)
 {
 	static const struct {
@@ -742,6 +1056,7 @@ int main(void)
 		{ "B1 errors and rejection", test_b1_errors_and_rejection },
 		{ "completed B1 qualification", test_b1_qualification },
 		{ "B1 head report", test_b1_head_report },
+		{ "B1 of a stalled source", test_b1_stalled_source },
 		{ "B1 schedule continuity", test_b1_schedule_continuity },
 		{ "disjoint receive regions", test_disjoint_receive_regions },
 		{ "validation", test_validation },

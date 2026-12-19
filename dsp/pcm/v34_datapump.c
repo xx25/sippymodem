@@ -2032,12 +2032,13 @@ static int process_v34(
 
 static void log_b1(struct modem *modem, const struct v34_b1_report *report)
 {
-	modem_diag(modem, "b1 errors=%u/%u head=%u/%u rest=%u/%u qualified=%s",
+	modem_diag(modem, "b1 errors=%u/%u head=%u/%u rest=%u/%u qualified=%s%s",
 		(unsigned)report->errors, (unsigned)report->bits,
 		(unsigned)report->head_errors, (unsigned)report->head_bits,
 		(unsigned)(report->errors - report->head_errors),
 		(unsigned)(report->bits - report->head_bits),
-		report->qualified ? "yes" : "no");
+		report->qualified ? "yes" : "no",
+		report->stalled ? " source=stalled" : "");
 }
 
 static void log_info0(struct modem *modem, const struct v34_info0 *info0)

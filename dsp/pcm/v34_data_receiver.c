@@ -6,6 +6,7 @@
 #include "v34_mapping_parameters.h"
 
 #include <stddef.h>
+#include <string.h>
 
 static bool b1_progress_is_valid(
 	const struct v34_data_receiver *receiver)
@@ -56,6 +57,16 @@ bool v34_data_receiver_is_valid(
 		       receiver->b1_received_bits - receiver->b1_head_bits &&
 	       receiver->b1_head_spill_bits <= V34_SCRAMBLER_BITS &&
 	       receiver->b1_head_spill_bits <= receiver->b1_head_bits &&
+	       receiver->b1_line_next < V34_B1_STALL_PERIOD_BITS &&
+	       receiver->b1_line_count <= receiver->b1_received_bits &&
+	       receiver->b1_lead_bits <= receiver->b1_line_count &&
+	       receiver->b1_fresh_bits <= receiver->b1_line_count &&
+	       receiver->b1_stall_end <= receiver->b1_line_count &&
+	       receiver->b1_stall_fresh_bits <= receiver->b1_fresh_bits &&
+	       receiver->b1_open_fresh_bits <= V34_B1_STALL_OPEN_BITS &&
+	       receiver->b1_open_fresh_bits <= receiver->b1_fresh_bits &&
+	       receiver->b1_stalled_frames <= V34_B1_STALL_MAX_FRAMES &&
+	       !(receiver->b1_stalled_frames != 0u && receiver->b1_active) &&
 	       (receiver->b1_head_bits == 0u) == (receiver->b1_received_bits == 0u) &&
 	       b1_progress_is_valid(receiver);
 }
@@ -98,14 +109,36 @@ bool v34_data_receiver_is_receiving_b1(
 	       receiver->b1_active;
 }
 
+/* B1 can include the acquisition boundary. More than one eighth of its
+ * known bits being wrong cannot qualify an online data receiver. */
+static bool b1_ones_arrived(const struct v34_data_receiver *receiver)
+{
+	return 8u * receiver->b1_error_bits <= receiver->b1_received_bits;
+}
+
+/* The peer sent B1's opening ones and then its buffer over and over, for
+ * at least one whole repeat, until B1's last error. Noise and a receiver out
+ * of step put errors on bits that repeat nothing: there about half the line
+ * bits before the last error are fresh, here at most the same eighth. A
+ * receiver whose decisions have stuck repeats itself as well, so the repeat
+ * must begin as the buffer does, with B1's opening. */
+static bool b1_source_stalled(const struct v34_data_receiver *receiver)
+{
+	return receiver->b1_lead_bits >= V34_B1_STALL_LEAD_BITS &&
+	       receiver->b1_stall_end >= 2u * V34_B1_STALL_PERIOD_BITS &&
+	       8u * (uint32_t)receiver->b1_open_fresh_bits <=
+		       V34_B1_STALL_OPEN_BITS &&
+	       8u * (uint32_t)receiver->b1_stall_fresh_bits <=
+		       (uint32_t)(receiver->b1_stall_end -
+				  V34_B1_STALL_PERIOD_BITS);
+}
+
 bool v34_data_receiver_b1_is_qualified(
 	const struct v34_data_receiver *receiver)
 {
-	/* B1 can include the acquisition boundary. More than one eighth of
-	 * its known bits being wrong cannot qualify an online data receiver. */
 	return receiver != NULL && !receiver->b1_active &&
 	       receiver->b1_received_bits != 0u &&
-	       8u * receiver->b1_error_bits <= receiver->b1_received_bits;
+	       (b1_ones_arrived(receiver) || b1_source_stalled(receiver));
 }
 
 bool v34_data_receiver_b1_report(
@@ -121,6 +154,8 @@ bool v34_data_receiver_b1_report(
 		.head_bits = receiver->b1_head_bits,
 		.head_errors = receiver->b1_head_error_bits,
 		.qualified = v34_data_receiver_b1_is_qualified(receiver),
+		.stalled = !b1_ones_arrived(receiver) &&
+			b1_source_stalled(receiver),
 	};
 	return true;
 }
@@ -147,6 +182,56 @@ static void b1_error_count(
 		if (head_auxiliary)
 			(*head_errors)++;
 	}
+}
+
+/* Enter one frame's primary bits, scrambled again as they were on the line,
+ * into the line history and return how many repeat the bit one period
+ * earlier. During B1 the stall counters follow. */
+static uint8_t observe_line_bits(
+	struct v34_data_receiver *receiver,
+	const struct v34_scrambler *descrambler_before,
+	const struct v34_received_mapping_frame *decoded)
+{
+	struct v34_scrambler scrambler = *descrambler_before;
+	uint8_t line[V34_MAX_MAPPING_FRAME_BITS];
+	uint8_t repeats = 0u;
+
+	if (v34_scramble_unpacked_bits(
+		    &scrambler, decoded->primary_bits,
+		    decoded->primary_bit_count, line) != V34_FRAMING_OK)
+		return 0u;
+	for (uint8_t index = 0; index < decoded->primary_bit_count; ++index) {
+		uint8_t *held = &receiver->b1_line_bits[receiver->b1_line_next >> 3];
+		uint8_t mask = (uint8_t)(1u << (receiver->b1_line_next & 7u));
+		bool first_period =
+			receiver->b1_line_count < V34_B1_STALL_PERIOD_BITS;
+		bool repeat = !first_period &&
+			((*held & mask) != 0u) == (line[index] != 0u);
+
+		repeats = (uint8_t)(repeats + (repeat ? 1u : 0u));
+		if (receiver->b1_active) {
+			bool one = decoded->primary_bits[index] == 1u;
+
+			if (one && receiver->b1_lead_bits == receiver->b1_line_count)
+				receiver->b1_lead_bits++;
+			if (!first_period && !repeat) {
+				receiver->b1_fresh_bits++;
+				if (receiver->b1_line_count <
+				    V34_B1_STALL_PERIOD_BITS + V34_B1_STALL_OPEN_BITS)
+					receiver->b1_open_fresh_bits++;
+			}
+			receiver->b1_line_count++;
+			if (!one) {
+				receiver->b1_stall_end = receiver->b1_line_count;
+				receiver->b1_stall_fresh_bits = receiver->b1_fresh_bits;
+			}
+		}
+		*held = line[index] != 0u ? (uint8_t)(*held | mask) :
+					    (uint8_t)(*held & ~mask);
+		receiver->b1_line_next = (uint8_t)(
+			(receiver->b1_line_next + 1u) % V34_B1_STALL_PERIOD_BITS);
+	}
+	return repeats;
 }
 
 enum v34_data_receive_result
@@ -205,9 +290,24 @@ v34_data_receiver_receive_mapping_frame(
 		next.b1_error_bits = (uint16_t)(next.b1_error_bits + errors);
 		next.b1_head_error_bits =
 			(uint16_t)(next.b1_head_error_bits + head_errors);
+		(void)observe_line_bits(&next, &receiver->descrambler, &decoded);
 		next.b1_active = !complete;
+		if (complete && !b1_ones_arrived(&next) && b1_source_stalled(&next))
+			next.b1_stalled_frames = V34_B1_STALL_MAX_FRAMES;
 		result = complete ? V34_DATA_RECEIVE_B1_COMPLETE :
 				    V34_DATA_RECEIVE_B1_IN_PROGRESS;
+	} else if (next.b1_stalled_frames != 0u) {
+		uint8_t repeats = observe_line_bits(
+			&next, &receiver->descrambler, &decoded);
+
+		/* Still the buffer and not data, or the source has started. */
+		if (8u * (decoded.primary_bit_count - repeats) <=
+		    decoded.primary_bit_count) {
+			memset(decoded.primary_bits, 1, decoded.primary_bit_count);
+			next.b1_stalled_frames--;
+		} else {
+			next.b1_stalled_frames = 0u;
+		}
 	}
 	if (!v34_data_receiver_is_valid(&next))
 		return V34_DATA_RECEIVE_INVALID_ARGUMENT;
