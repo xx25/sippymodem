@@ -13,6 +13,7 @@
 #define _GNU_SOURCE /* POLLRDHUP */
 
 #include <sippymodem.h>
+#include <memory_ready.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -755,9 +756,13 @@ int main(int argc, char **argv)
 	sc.password = env("SIP_PASSWORD");
 	sc.domain = env("SIP_DOMAIN");
 	sc.proxy_uri = env("SIP_PROXY");
-	unsigned int reg = 1, port = 5060;
-	if (!env_uint("SIP_REGISTER", 0, 1, &reg) || !env_uint("SIP_PORT", 0, 65535, &port))
+	unsigned int reg = 1, port = 5060, lock_memory = 1;
+	if (!env_uint("SIP_REGISTER", 0, 1, &reg) || !env_uint("SIP_PORT", 0, 65535, &port) ||
+	    !env_uint("SIP_LOCK_MEMORY", 0, 1, &lock_memory))
 		return 2;
+	/* A call must not wait for memory: before anything is allocated that
+	 * a call will use, and before any other thread exists. */
+	bool memory_ready = lock_memory && memory_ready_prepare();
 	sc.register_account = reg != 0;
 	sc.listen_port = port;
 	char identity[300], registrar[300];
@@ -843,6 +848,20 @@ int main(int argc, char **argv)
 	}
 	logf_("info", "version %s line=%s socket=%s sip=%s port=%u codec=%s ms=%u", VERSION, app.name,
 		app.socket_path, sc.identity_uri, sippymodem_listen_port(app.server), lc.alaw ? "PCMA" : "PCMU", ms);
+	/* The line's threads exist by now; its media thread has readied its
+	 * own stack. A refusal costs nothing but the protection. */
+	if (lock_memory) {
+		memory_ready_stack(true);
+		int refused = memory_ready_lock();
+		if (!memory_ready)
+			logf_("warning", "memory could not all be made ready ahead of calls%s",
+				refused == 0 ? "; what there is of it is locked" : "");
+		else if (refused == 0)
+			logf_("info", "memory ready and locked");
+		if (refused != 0 && refused != ENOSYS)
+			logf_("warning", "memory not locked (%s); raise the locked-memory limit "
+				"(LimitMEMLOCK=infinity) to keep it in RAM", strerror(refused));
+	}
 
 	int status = 0;
 	while (!stop_requested) {

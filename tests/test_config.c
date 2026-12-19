@@ -17,6 +17,7 @@ static const char *const config_environment[] = {
 	"SIP_JB_MS",       "SIP_FRAME_MS",    "SIP_REMOTE_CLOCK", "SIP_TX_HOLD_MS",
 	"SIP_GAIN",        "SIP_TX_GAIN",     "SIP_RX_GAIN",
 	"MODEM_LOG_TARGET", "SIP_RECORD_PREFIX", "SIP_TRACE", "SIP_PCM_CODEC_GRID",
+	"SIP_LOCK_MEMORY",
 };
 
 static void clear_environment(void)
@@ -51,6 +52,7 @@ static bool test_defaults(void)
 	      "wrong default RTP frame duration");
 	CHECK(!config.media.pcm_codec_grid, "physical PCM timing should be the default");
 	CHECK(config.media.remote_clock, "remote clock should be enabled");
+	CHECK(config.lock_memory, "memory should be made ready and locked by default");
 	CHECK(config.media.transmit_gain == 1.0 &&
 		      config.media.receive_gain == 1.0,
 	      "wrong default media gain");
@@ -83,6 +85,7 @@ static bool set_test_environment(void)
 	       setenv("SIP_TX_HOLD_MS", "15", 1) == 0 &&
 	       setenv("SIP_REMOTE_CLOCK", "false", 1) == 0 &&
 	       setenv("SIP_PCM_CODEC_GRID", "true", 1) == 0 &&
+	       setenv("SIP_LOCK_MEMORY", "off", 1) == 0 &&
 	       setenv("SIP_GAIN", "0.75", 1) == 0 &&
 	       setenv("SIP_RX_GAIN", "0.80", 1) == 0 &&
 	       setenv("SIP_RECORD_PREFIX", "/tmp/modem-call", 1) == 0;
@@ -142,6 +145,7 @@ static bool test_environment_overrides(void)
 		      config.media.frame_duration_ms == 20,
 	      "media timing settings were not applied");
 	CHECK(config.media.pcm_codec_grid, "explicit codec topology was not applied");
+	CHECK(!config.lock_memory, "memory setting was not applied");
 	CHECK(!config.media.remote_clock, "remote clock setting was not applied");
 	/* Compare the parsed double with a literal rounded to the same precision. */
 	CHECK(config.media.transmit_gain == 0.75 &&
@@ -183,6 +187,7 @@ static bool test_invalid_environment(void)
 	       expect_invalid_value("SIP_PORT", "65536") &&
 	       expect_invalid_value("SIP_TRACE", "sometimes") &&
 	       expect_invalid_value("SIP_REGISTER", "sometimes") &&
+	       expect_invalid_value("SIP_LOCK_MEMORY", "mostly") &&
 	       expect_invalid_value("SIP_GAIN", "NaN") &&
 	       expect_invalid_value("SIP_CODEC", "lossy") &&
 	       expect_invalid_value("SIP_USER", oversized);

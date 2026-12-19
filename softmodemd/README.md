@@ -70,6 +70,7 @@ Settings come from the environment (the names follow `slmodemd`):
 | `MODEM_COMPRESSION` | `3` | Bit 0 V.42bis, bit 1 V.44. |
 | `CALL_TIMEOUT_MS` | `60000` | A whole call attempt, from the first SIP message to `CONNECT`. |
 | `SIP_RECORD_PREFIX` | | Record the call's audio and RTP for diagnosis (private files). |
+| `SIP_LOCK_MEMORY` | `1` | Prepare the memory a call needs before the first call and lock it into RAM, so that the audio thread does not have to wait for a page in the middle of a call: on a machine that is short of memory, or whose disk is busy, such a wait makes the line's audio leave tens of milliseconds late at the start of training and of data. Locking needs `LimitMEMLOCK=infinity` (as in the example unit); without it the log says `not locked` and an idle line's memory can still go to swap. |
 
 Diagnostics go to stderr: the daemon's own lines and every line of the modem's
 per-call log.

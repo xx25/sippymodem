@@ -18,4 +18,5 @@ void config_init(struct app_config *config)
 	config->media.remote_clock = true;
 	config->media.transmit_gain = 1.0;
 	config->media.receive_gain = 1.0;
+	config->lock_memory = true;
 }

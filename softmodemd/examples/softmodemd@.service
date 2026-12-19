@@ -14,6 +14,8 @@ RuntimeDirectory=softmodemd
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 ExecStart=/usr/local/bin/softmodemd --socket /run/softmodemd/%i.sock --name %i
+# The line keeps its memory in RAM (SIP_LOCK_MEMORY): about 26 MB a line.
+LimitMEMLOCK=infinity
 Restart=always
 RestartSec=3s
 TimeoutStopSec=10s

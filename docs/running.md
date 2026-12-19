@@ -77,6 +77,7 @@ The executable reads these settings once at startup:
 | `SIP_TX_HOLD_MS` | `0`; milliseconds after its frame was due that each packet leaves, for an even spacing whatever the DSP load; at most three quarters of `SIP_FRAME_MS`, no effect with `SIP_JB_MS=0` or `SIP_REMOTE_CLOCK=0`; `0` sends when the frame is computed |
 | `SIP_GAIN`, `SIP_TX_GAIN`, `SIP_RX_GAIN` | Linear gains, default `1.0`; direction-specific settings override the shared value |
 | `SIP_PCM_CODEC_GRID` | `0`; enable only for a known direct digital codec path with no analog conversion |
+| `SIP_LOCK_MEMORY` | `1`; prepare the memory a call needs before the first call and lock it into RAM, so that the audio thread does not have to wait for a page in the middle of a call. Locking needs the locked-memory limit raised (`LimitMEMLOCK=infinity` in a systemd unit, `ulimit -l unlimited`); without that the memory is prepared but may still be swapped out while the line is idle, and the log says so |
 | `SIP_AUTO_ANSWER` | `0`; when `1`, SIP accepts incoming calls and starts the answering modem without waiting for `ATA` |
 | `SIP_TRACE`, `SIP_LOG_LEVEL` | Trace enable (`0`) and PJSIP level (`4`) |
 | `SIP_RECORD_PREFIX` | Optional fresh private capture prefix; existing capture files are never overwritten |

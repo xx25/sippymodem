@@ -225,6 +225,23 @@ training signal (call test, returns at 600, 675 and 746 ms).
 In `v34-rx-select` a `metric` near 90 with `rtd_ms` above 600 says the far
 echo is being cancelled; near 900 it is not.
 
+## A call must not wait for memory
+
+None of the above helps if our own audio leaves late. Left alone, the thread
+that runs the datapumps takes its memory from the kernel a page at a time on
+first use: some 360 pages at once when training begins, the stack as far as
+a call nests deeper than the idle loop, more at the start of data. On a host
+that is short of memory or has a busy disk each of those can wait, and an
+idle line's pages go to swap. Measured on 2026-12-19: our RTP 41 ms late at
+the first data bits of a call and 46 and 67 ms late at the start of training,
+in both directions at once. With `SIP_LOCK_MEMORY` (on by default, see
+[Running](running.md)) the memory is paid for before the first call and
+locked; the start-up log says `memory ready and locked`, or `not locked`
+with the reason when the locked-memory limit forbids it. Real-time priority
+for the process and a processor that is not kept at its lowest clock are
+the other two conditions: at 1.5 GHz on a four-core Atom-class machine the
+datapumps need up to 8 ms of every 20 ms in Phase 3 and Phase 4.
+
 ## Open points
 
 - A timing loop frozen by the quality supervisor stays frozen through a

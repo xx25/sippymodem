@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "media_workers.h"
 #include "line.h"
+#include "memory_ready.h"
 #include "wake_signal.h"
 
 #include <errno.h>
@@ -21,6 +22,9 @@ struct media_worker {
 static void *worker_main(void *context)
 {
 	struct media_worker *worker = context;
+	/* This thread runs the line's datapumps: a call must not be the first
+	 * to reach that deep into its stack. */
+	memory_ready_stack(false);
 	pthread_mutex_lock(&worker->mutex);
 	for (;;) {
 		while (!worker->pending && !worker->stopping)

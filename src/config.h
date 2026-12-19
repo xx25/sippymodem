@@ -77,6 +77,8 @@ static inline unsigned media_transmit_hold_ms(const struct media_config *config)
 
 struct app_config {
 	enum log_target log_target; /* Compatibility executable output only. */
+	/* Keep the process's memory in RAM; see memory_ready.h. */
+	bool lock_memory;
 	struct sip_config sip;
 	struct media_config media;
 	struct recording_config recording;

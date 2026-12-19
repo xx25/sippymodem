@@ -35,6 +35,7 @@
 
 #include "config.h"
 #include "log_target.h"
+#include "memory_ready.h"
 #include "loop.h"
 #include "runtime.h"
 
@@ -187,6 +188,9 @@ int program_main(int argc, char *argv[])
 		return PROGRAM_EXIT_FAILURE;
 	}
 
+	/* Before anything is allocated that a call will use, and before any
+	 * other thread exists. */
+	bool memory_ready = config.lock_memory && memory_ready_prepare();
 	errno = 0;
 	runtime = modem_runtime_create(&config, label);
 	if (runtime == NULL) {
@@ -212,6 +216,24 @@ int program_main(int argc, char *argv[])
 			strerror(failure));
 		exit_code = PROGRAM_EXIT_FAILURE;
 		goto close;
+	}
+	/* The datapumps run on this thread, and the runtime's own threads
+	 * exist by now. A refusal costs nothing but the protection. */
+	if (config.lock_memory) {
+		int refused;
+
+		memory_ready_stack(true);
+		refused = memory_ready_lock();
+		if (!memory_ready)
+			log_target_printf(LOG_WARNING, "%s: memory could not all be "
+				"made ready ahead of calls%s\n", label,
+				refused == 0 ? "; what there is of it is locked" : "");
+		else if (refused == 0)
+			log_target_printf(LOG_INFO, "%s: memory ready and locked\n", label);
+		if (refused != 0 && refused != ENOSYS)
+			log_target_printf(LOG_WARNING, "%s: memory not locked (%s); "
+				"raise the locked-memory limit to keep it in RAM\n",
+				label, strerror(refused));
 	}
 	loop_result = modem_loop_run(runtime, &running, &loop_error);
 	if (loop_result != MODEM_LOOP_OK) {

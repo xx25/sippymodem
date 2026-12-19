@@ -203,6 +203,7 @@ int config_apply_environment(
 			     error));
 	APPLY(apply_boolean(&updated.media.remote_clock, "SIP_REMOTE_CLOCK",
 			    error));
+	APPLY(apply_boolean(&updated.lock_memory, "SIP_LOCK_MEMORY", error));
 	APPLY(apply_boolean(&updated.media.pcm_codec_grid, "SIP_PCM_CODEC_GRID",
 			    error));
 	APPLY(apply_string(updated.recording.prefix,

@@ -7,6 +7,7 @@
 
 #include <config.h>
 #include <loop.h>
+#include <memory_ready.h>
 #include <runtime.h>
 
 #include <errno.h>
@@ -297,12 +298,93 @@ static bool test_log_selection_and_cleanup(void)
 	return true;
 }
 
+#if MEMORY_READY_SUPPORTED
+static unsigned long minor_faults(void)
+{
+	struct rusage usage;
+
+	return getrusage(RUSAGE_SELF, &usage) == 0 ?
+		(unsigned long)usage.ru_minflt : 0ul;
+}
+
+/* What a call does to memory: a block of a datapump's size, cleared, used and
+ * given back, call after call, and a stack as deep as a call nests. */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static unsigned call_like_use(void)
+{
+	enum { DATAPUMP_BYTES = 1536 * 1024, CALL_STACK_BYTES = 480 * 1024 };
+	volatile unsigned char deep[CALL_STACK_BYTES];
+	unsigned sum = 0;
+
+	for (size_t at = 0; at < sizeof(deep); at += MEMORY_READY_PAGE_BYTES)
+		deep[at] = (unsigned char)at;
+	for (unsigned call = 0; call < 8; ++call) {
+		volatile unsigned char *block = calloc(1, DATAPUMP_BYTES);
+
+		if (block == NULL)
+			return 0;
+		for (size_t at = 0; at < DATAPUMP_BYTES; at += MEMORY_READY_PAGE_BYTES)
+			block[at] = (unsigned char)(at + call);
+		sum += block[DATAPUMP_BYTES - MEMORY_READY_PAGE_BYTES] + deep[0];
+		free((void *)block);
+	}
+	return sum + 1;
+}
+
+/* Made ready, the process takes no more pages for that: without it each of
+ * those blocks is a mapping of its own, about 375 pages first touched in the
+ * call that uses it. */
+static bool test_memory_made_ready(void)
+{
+	unsigned long before, taken;
+	struct rlimit stack;
+	const char *preload = getenv("LD_PRELOAD");
+
+	/* Valgrind's allocator keeps freed blocks aside and maps its own
+	 * memory: page counts mean nothing under it. */
+	if (preload != NULL && strstr(preload, "vgpreload") != NULL) {
+		fprintf(stderr, "            (not measured under Valgrind)\n");
+		return true;
+	}
+	/* Where production leaves a step undone, so does this: a kernel
+	 * that cannot bring mappings in, a stack limit too small to touch. */
+	if (!memory_ready_prepare() ||
+	    getrlimit(RLIMIT_STACK, &stack) != 0 ||
+	    (stack.rlim_cur != RLIM_INFINITY &&
+	     stack.rlim_cur < 4u * MEMORY_READY_STACK_BYTES)) {
+		fprintf(stderr, "            (not measured: memory cannot be "
+			"made ready here)\n");
+		return true;
+	}
+	memory_ready_stack(true);
+	before = minor_faults();
+	CHECK(call_like_use() != 0, "call-like use could not allocate");
+	taken = minor_faults() - before;
+	CHECK(taken <= 16ul,
+	      "%lu pages were first touched by call-like use after the memory "
+	      "had been made ready", taken);
+	return true;
+}
+#else
+static bool test_memory_made_ready(void)
+{
+	CHECK(memory_ready_prepare() && memory_ready_lock() == ENOSYS,
+	      "a platform without the means did not say so quietly");
+	memory_ready_stack(true);
+	return true;
+}
+#endif
+
 int main(void)
 {
 	static const struct {
 		const char *name;
 		bool (*run)(void);
 	} tests[] = {
+		/* First: it measures what the process has not touched yet. */
+		{ "memory made ready", test_memory_made_ready },
 		{ "owned lifecycle", test_runs_owned_lifecycle },
 		{ "log selection and cleanup", test_log_selection_and_cleanup },
 		{ "invocation and configuration",
