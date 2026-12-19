@@ -4038,6 +4038,218 @@ static bool test_v22bis_mark_transition(void)
 	return true;
 }
 
+/* A V.22bis answerer behind a long round trip and a line that drops out, as
+ * recorded on a call that fell back from V.8. Its V.25 answer tone dips and
+ * climbs back, which is not ANSam. Its S1 reply is lost but for a few
+ * symbols, so it goes on to 2400 bit/s alone, hears none from us, and then
+ * retrains as V.22bis 6.4 has it: S1 and scrambled ones at 1200 bit/s, again
+ * and again until it hears an S1. The line takes one of those S1 whole and
+ * the start of each of the others, and the far end misses our first reply.
+ * The caller must stay with it and answer until the two meet at 2400. */
+static bool run_v22bis_lost_reply(enum g711_law law)
+{
+	enum {
+		ROUND_TRIP = MODEM_RATE * 8 / 5,
+		ANSWER_TONE = MODEM_RATE * 33 / 10,
+		SYMBOL = MODEM_RATE / 600,
+		S1 = V22BIS_RATE_SIGNAL_SYMBOLS * MODEM_RATE / 600,
+		/* Half the span of the transmit pulse. */
+		LAG = 3 * MODEM_RATE / 600,
+	};
+	static const char *const commands[] = {
+		"ATZ\r", "ATE0\r", "ATX3\r", "AT\\N0\r", "AT+DS=0,0\r",
+	};
+	static const uint8_t expected[] = { 'n', 0, 255 };
+	const struct qam_channel channel = {
+		.sample_rate = MODEM_RATE,
+		.symbol_rate_numerator = 600, .symbol_rate_denominator = 1,
+		.carrier_frequency_numerator = 2400,
+		.carrier_frequency_denominator = 1,
+		.rolloff = 0.75, .pulse_span_symbols = 6,
+	};
+	enum { FAR_TONE, FAR_MARK, FAR_S1, FAR_1200, FAR_2400 } far = FAR_TONE;
+	struct integration_endpoint endpoint;
+	struct v22_rate_monitor ours;
+	struct single_tone_transmitter tone;
+	struct qam_modulator modulator;
+	struct v22_symbol_encoder encoder;
+	struct qam_point point = { 0 };
+	unsigned quadrant = 0, rate_symbols = 0, far_s1 = 0, heard_s1 = 0;
+	size_t since = 0, s1_at = 0, heard = SIZE_MAX, speed_at = SIZE_MAX;
+	size_t data_at = SIZE_MAX, data_bit = 0, end = SIZE_MAX;
+	uint32_t noise = 0x9e3779b9u;
+	bool met = false, connected = false, payload = false;
+
+	CHECK(endpoint_init(&endpoint, "V.22bis lost rate reply") &&
+	      configure_recording_replay(&endpoint, commands, ARRAY_LENGTH(commands)) &&
+	      v22_rate_monitor_init(&ours, 0) &&
+	      single_tone_transmitter_init(&tone, 2100, 4600) == SINGLE_TONE_OK &&
+	      qam_modulator_init(&modulator, &channel, 12000) == QAM_OK &&
+	      v22_symbol_encoder_init(&encoder, 0) == V22_FRAMING_OK,
+	      "V.22bis lost-reply fixture setup failed");
+	CHECK(modem_write(endpoint.modem, "ATDrecording\r", 13) == 13 &&
+	      modem_report_outgoing_call_connected(endpoint.modem) == 0,
+	      "V.22bis lost-reply fixture did not originate");
+	endpoint.output_count = 0;
+	for (size_t sample = 0; sample < end && sample < 40u * MODEM_RATE; ++sample) {
+		int16_t generated = 0;
+		size_t from_s1 = sample - s1_at;
+		bool hit = false;
+
+		if (far == FAR_TONE) {
+			double level = 1.0;
+			unsigned ms = (unsigned)(sample * 1000u / MODEM_RATE);
+
+			CHECK(single_tone_transmitter_sample(&tone, &generated) == SINGLE_TONE_OK &&
+			      (sample % (MODEM_RATE * 9 / 20) != 0 ||
+			       single_tone_transmitter_reverse(&tone) == SINGLE_TONE_OK),
+			      "V.25 answer tone generation failed");
+			/* It starts low, and after its first reversal falls to a tenth
+			 * and takes a quarter of a second to come back. */
+			if (ms < 250)
+				level = 0.15;
+			else if (ms >= 500 && ms < 560)
+				level = 0.1;
+			else if (ms >= 560 && ms < 830)
+				level = 0.1 + 0.9 * (ms - 560) / 270.0;
+			generated = (int16_t)lround(level * generated);
+			if (sample >= ANSWER_TONE)
+				generated = 0;
+			if (sample >= ANSWER_TONE + MODEM_RATE * 75 / 1000) {
+				far = FAR_MARK;
+				since = sample;
+			}
+		}
+		if (far != FAR_TONE) {
+			bool ready = qam_modulator_can_accept_symbol(&modulator), accepted;
+			bool restart = false;
+
+			if (ready && far == FAR_MARK && sample >= heard) {
+				/* It turns to 2400 600 ms after hearing our S1. */
+				speed_at = sample + MODEM_RATE * 3 / 5;
+				restart = true;
+			} else if (ready && far == FAR_1200 && sample >= speed_at) {
+				CHECK(v22_symbol_encoder_init(&encoder, quadrant) ==
+				      V22_FRAMING_OK, "far 2400 encoder failed");
+				far = FAR_2400;
+				since = sample;
+				if (met)
+					data_at = sample + MODEM_RATE / 2;
+			} else if (ready && far == FAR_1200 && speed_at == SIZE_MAX &&
+				   sample - since >= MODEM_RATE * 8 / 5) {
+				restart = true;
+			} else if (ready && far == FAR_2400 && !met &&
+				   sample - since >= MODEM_RATE * 5 / 2) {
+				/* No 2400 bit/s came back: retrain. */
+				speed_at = SIZE_MAX;
+				restart = true;
+			}
+			if (restart) {
+				far = FAR_S1;
+				rate_symbols = 0;
+				s1_at = sample;
+				far_s1++;
+			}
+			if (ready && far == FAR_S1 && rate_symbols == V22BIS_RATE_SIGNAL_SYMBOLS) {
+				CHECK(v22_symbol_encoder_init(&encoder, quadrant) ==
+				      V22_FRAMING_OK, "far mark encoder failed");
+				far = FAR_1200;
+				since = sample;
+			}
+			if (ready && far == FAR_MARK) {
+				quadrant = (quadrant + 3u) & 3u;
+			} else if (ready && far == FAR_S1) {
+				uint8_t turn;
+
+				CHECK(v22bis_rate_signal_turn(rate_symbols++, &turn) ==
+				      V22_FRAMING_OK, "far S1 generation failed");
+				quadrant = (quadrant + turn) & 3u;
+			} else if (ready && far == FAR_1200) {
+				uint8_t next;
+
+				CHECK(v22_symbol_encode(&encoder, 1, 1, &next, true) ==
+				      V22_FRAMING_OK, "far scrambled mark failed");
+				quadrant = next;
+			}
+			if (ready && far == FAR_2400) {
+				uint8_t bits[4] = { 1, 1, 1, 1 }, symbol;
+
+				if (sample >= data_at)
+					for (unsigned bit = 0; bit < 4; ++bit, ++data_bit)
+						if (data_bit < sizeof(expected) * 10u) {
+							unsigned position = data_bit % 10u;
+
+							bits[bit] = position == 0 ? 0 : position == 9 ? 1 :
+								(expected[data_bit / 10u] >> (position - 1u)) & 1u;
+						}
+				CHECK(v22bis_symbol_encode(&encoder, bits, &symbol) ==
+				      V22_FRAMING_OK && v22bis_constellation_point(symbol, &point) ==
+				      V22_FRAMING_OK, "far data point failed");
+				quadrant = symbol >> 2;
+				if (data_bit >= sizeof(expected) * 10u && end == SIZE_MAX)
+					end = sample + MODEM_RATE / 2u;
+			} else if (ready) {
+				CHECK(v22bis_1200_constellation_point(quadrant, &point) ==
+				      V22_FRAMING_OK, "far 1200 point failed");
+			}
+			CHECK(qam_modulator_sample(&modulator, &point, &generated, &accepted) ==
+			      QAM_OK && accepted == ready, "far waveform generation failed");
+		}
+		/* What the line takes, leaving a fifth of the level and no phase:
+		 * all but the start of the S1 reply and a moment of the scrambled
+		 * ones after it, the whole first retrain S1, and the first symbols
+		 * of every later one. */
+		if (far_s1 == 1)
+			hit = (from_s1 >= LAG + 6 * SYMBOL && from_s1 < LAG + S1 + 80) ||
+				(from_s1 >= LAG + S1 + MODEM_RATE / 4 &&
+				 from_s1 < LAG + S1 + MODEM_RATE / 4 + 160);
+		else if (far_s1 == 2)
+			hit = from_s1 < LAG + S1 + 80;
+		else if (far_s1 > 2)
+			hit = from_s1 < LAG + 8 * SYMBOL;
+		noise = noise * 1664525u + 1013904223u;
+		if (hit)
+			generated = (int16_t)((int32_t)(noise >> 20) - 2048);
+		endpoint.receive[sample % SIP_FRAME_SAMPLES] = g711_quantize(law, generated);
+		if (sample % SIP_FRAME_SAMPLES != SIP_FRAME_SAMPLES - 1u)
+			continue;
+		modem_process(endpoint.modem, endpoint.receive, endpoint.transmit,
+			SIP_FRAME_SAMPLES);
+		CHECK(endpoint_drain(&endpoint) &&
+		      v22_rate_monitor_observe(&ours, endpoint.transmit),
+		      "V.22bis lost-reply output overflowed");
+		CHECK(far != FAR_TONE ||
+		      strcmp(modem_protocol_step(endpoint.modem), "V.8/CM-wait-JM") != 0,
+		      "a recovering V.25 answer tone was taken for ANSam");
+		connected |= modem_is_online(endpoint.modem, DP_V22BIS);
+		if (ours.starts == heard_s1)
+			continue;
+		/* The far end answers our first S1, misses the second, and takes
+		 * the third as the reply to its retrain. */
+		heard_s1 = ours.starts;
+		if (heard_s1 == 1) {
+			heard = sample + ROUND_TRIP;
+		} else if (heard_s1 == 3) {
+			speed_at = sample + ROUND_TRIP + MODEM_RATE * 3 / 5;
+			met = true;
+		}
+	}
+	for (size_t offset = 0; offset + sizeof(expected) <= endpoint.output_count; ++offset)
+		payload |= memcmp(endpoint.output + offset, expected, sizeof(expected)) == 0;
+	CHECK(connected && payload && heard_s1 == 3,
+	      "V.22bis did not survive a lost rate reply (law=%u far S1=%u ours=%u "
+	      "connected=%u data=%u step=%s)", law, far_s1, heard_s1, connected, payload,
+	      modem_protocol_step(endpoint.modem));
+	endpoint_destroy(&endpoint);
+	return true;
+}
+
+static bool test_v22bis_lost_reply(void)
+{
+	return run_v22bis_lost_reply(G711_LAW_PCMU) &&
+	       run_v22bis_lost_reply(G711_LAW_PCMA);
+}
+
 enum { REPLAY_ECHO_MAX_TAPS = 256, REPLAY_ECHO_HISTORY = 1u << 15 };
 
 /* A linear echo path measured in the original call: the delay of its first
@@ -6673,6 +6885,23 @@ int main(void)
 		},
 
 		{
+			.id = DP_V92, .answerer_id = DP_V22BIS,
+			.name = "automatic legacy V.22bis after ANS at a 1.6 s round trip",
+			.connected_id = DP_V22BIS,
+			.selection_command = "AT\r",
+			.answerer_selection_command = "AT+MS=122,0,2400,2400\r",
+			.caller_tx_rate = 2400, .caller_rx_rate = 2400,
+			.answerer_tx_rate = 2400, .answerer_rx_rate = 2400,
+			/* The V.25 answer sequence and the delay of a recorded call. */
+			.answer_tone_prefix_ms = 3300,
+			.caller_delay_frames = 80,
+			.training_frame_limit = 500,
+			.automode = true, .answerer_fixed = true,
+			.raw_transport = true, .factory_transport = true,
+			.automatic_pcm_roles = true,
+		},
+
+		{
 			.id = DP_V22BIS, .answerer_id = DP_V22,
 			.name = "automatic V.22bis caller to legacy V.22",
 			.connected_id = DP_V22,
@@ -7594,6 +7823,12 @@ int main(void)
 	if (!test_v22bis_mark_transition())
 		return 1;
 	fprintf(stderr, "[       OK ] V.22bis steady-mark timing reacquisition\n");
+	fprintf(stderr, "[ RUN      ] V.22bis lost rate reply\n");
+	if (!test_v22bis_lost_reply()) {
+		fprintf(stderr, "[  FAILED  ] V.22bis lost rate reply\n");
+		return 1;
+	}
+	fprintf(stderr, "[       OK ] V.22bis lost rate reply\n");
 	fprintf(stderr, "[ RUN      ] abandoned V.22 calling probe\n");
 	if (!run_v22_abandoned_probe()) {
 		fprintf(stderr, "[  FAILED  ] abandoned V.22 calling probe\n");

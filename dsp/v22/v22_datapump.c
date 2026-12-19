@@ -49,7 +49,9 @@ enum {
 	V22BIS_RETRAIN_MIN_REPEATED_PAIRS = 3,
 	V22_RETRAIN_RETRY_SAMPLES = MODEM_RATE * 12 / 10,
 	/* Local interoperability allowance before probing a 600-bit/s peer.
-	 * Slow reciprocal S1 must not restart an acquired 1200/2400 path. */
+	 * Slow reciprocal S1 must not restart an acquired 1200/2400 path. The
+	 * same allowance bounds the wait for a V.22 answerer's scrambled ones
+	 * and for the 2400 bit/s that should follow an answered S1. */
 	V22BIS_RATE_REPLY_WAIT_SAMPLES = 4 * MODEM_RATE,
 	/* Preserve acquired timing across short dips at training boundaries. */
 	V22_TRAINING_GAP_SAMPLES = MODEM_RATE / 50,
@@ -332,7 +334,9 @@ static struct v22_datapump *v22_from_dp(struct dp *dp)
 	       datapump->training_state != V22_TRAINING_ONLINE &&
 	       !datapump_is_retraining(datapump)))) ||
 	    (datapump->training_state != V22_TRAINING_WAIT_SCRAMBLED_MARK &&
-	     (datapump->rate_signal_wait_samples != 0 ||
+	     ((datapump->rate_signal_wait_samples != 0 &&
+	       (datapump->training_state != V22_TRAINING_V22BIS_CONFIRM ||
+		!datapump->originator || datapump_is_retraining(datapump))) ||
 	      datapump->rate_signal_late_candidate ||
 	      datapump->rate_signal_reply_sent)) ||
 	    (datapump->rate_signal_late_candidate &&
@@ -801,7 +805,14 @@ static int observe_bits(
 	     (datapump->training_state == V22_TRAINING_WAIT_SCRAMBLED_MARK &&
 	      MODEM_AUTOMODE(datapump->dp.modem) &&
 	      datapump->dp.modem->min_rate <= V22_1200_BIT_RATE &&
-	      datapump->dp.modem->max_rate >= V22_1200_BIT_RATE))) {
+	      datapump->dp.modem->max_rate >= V22_1200_BIT_RATE &&
+	      /* A V.22 answerer sends its scrambled ones within the reply
+	       * wait. Later ones follow an S1 that was lost: a V.22bis peer
+	       * sends them between the S1 of its retrain (6.4). A run that
+	       * began inside the wait may still finish after it. */
+	      (datapump->rate_signal_wait_samples <
+		       V22BIS_RATE_REPLY_WAIT_SAMPLES ||
+	       datapump->scrambled_mark_bits != 0)))) {
 		uint32_t target = scrambled_confirmation_target(datapump);
 
 		/* Unscrambled mark also descrambles to ones after 17 bits. Reject
@@ -923,8 +934,8 @@ static int observe_v22bis_rate_signal(
 	if (event == V22BIS_RATE_SIGNAL_STARTED) {
 		datapump->answer_mark_reacquire_pending = false;
 		/* A retrying peer decides at its S1 boundary whether we replied.
-		 * Start after the stable prefix, then require the complete S1 before
-		 * advancing our own transition clocks. */
+		 * Start after the stable prefix, then require a reply it can
+		 * recognize before advancing our own transition clocks. */
 		datapump->rate_signal_late_candidate =
 			datapump->originator &&
 			datapump->rate_signal_wait_samples >=
@@ -940,9 +951,13 @@ static int observe_v22bis_rate_signal(
 	}
 	if (event == V22BIS_RATE_SIGNAL_ENDED ||
 	    event == V22BIS_RATE_SIGNAL_FULLY_ENDED) {
+		/* The peer acts on the S1 we sent in reply, however much of its
+		 * own reached us: after its 2400-bit/s signal a line has delivered
+		 * 53 and 46 of the 60 symbols. */
 		bool accept = !datapump->rate_signal_late_candidate ||
 			(datapump->rate_signal_reply_sent &&
-			 event == V22BIS_RATE_SIGNAL_FULLY_ENDED);
+			 datapump->rate_signal_tx_symbols >=
+				 V22BIS_RATE_SIGNAL_MIN_SYMBOLS);
 		bool reciprocal = datapump->rate_signal_reply_sent;
 
 		datapump->rate_signal_late_candidate = false;
@@ -1584,6 +1599,31 @@ static int receive_sample(
 	return 0;
 }
 
+/* A peer whose 2400 bit/s does not follow our reply to its S1 did not hear
+ * the reply and sends its S1 again (V.22bis 6.4). Go back to answer it. */
+static int resume_rate_signal_wait(struct v22_datapump *datapump)
+{
+	uint8_t phase = receive_phase_quadrant(datapump);
+
+	/* The 2400 bit/s encoder carries the transmit phase once it has
+	 * started; before that the 1200 bit/s one still does. */
+	if (datapump->training_state == V22_TRAINING_V22BIS_CONFIRM)
+		datapump->transmit_quadrant =
+			datapump->v22bis_encoder.phase_quadrant;
+	if (start_scrambled_transmit(datapump) != 0 ||
+	    v22_symbol_decoder_init(&datapump->decoder, phase) !=
+		    V22_FRAMING_OK ||
+	    single_tone_detector_reset(&datapump->answer_mark) !=
+		    SINGLE_TONE_OK)
+		return -1;
+	datapump->training_state = V22_TRAINING_WAIT_SCRAMBLED_MARK;
+	datapump->phase_samples = 0;
+	datapump->scrambled_mark_bits = 0;
+	datapump->v22bis_confirm_bits = 0;
+	datapump->v22bis_receiver_initialized = false;
+	return 0;
+}
+
 static int enter_link(struct v22_datapump *datapump)
 {
 	bool retrained = datapump_is_retraining(datapump);
@@ -1680,7 +1720,8 @@ static int advance_training_timer(
 			       restart_retrain(datapump) : 0;
 	}
 	if (datapump_uses_v22bis(datapump) && datapump->originator &&
-	    datapump->training_state == V22_TRAINING_WAIT_SCRAMBLED_MARK)
+	    (datapump->training_state == V22_TRAINING_WAIT_SCRAMBLED_MARK ||
+	     datapump->training_state == V22_TRAINING_V22BIS_CONFIRM))
 		datapump_add_samples_bounded(
 			&datapump->rate_signal_wait_samples, 1,
 			V22BIS_RATE_REPLY_WAIT_SAMPLES);
@@ -1707,6 +1748,14 @@ static int advance_training_timer(
 		if (datapump_uses_v22bis(datapump) &&
 		    datapump->phase_samples >=
 			    V22BIS_TRANSMIT_START_SAMPLES) {
+			/* The 2400 bit/s receiver starts on what follows the
+			 * peer's S1. A late S1 is answered from what a line left
+			 * of it, and then nothing usable may follow: the peer
+			 * sends its S1 again (V.22bis 6.4), so wait for that. */
+			if (datapump->originator &&
+			    !datapump_is_retraining(datapump) &&
+			    !datapump->v22bis_receiver_initialized)
+				return resume_rate_signal_wait(datapump);
 			if (start_v22bis_transmit(datapump) != 0)
 				return -1;
 		} else if (!datapump_uses_v22bis(datapump) &&
@@ -1730,6 +1779,9 @@ static int advance_training_timer(
 			if (enter_link(datapump) != 0)
 				return -1;
 			*linked = true;
+		} else if (datapump->rate_signal_wait_samples >=
+			   V22BIS_RATE_REPLY_WAIT_SAMPLES) {
+			return resume_rate_signal_wait(datapump);
 		}
 	}
 	return 0;
@@ -1936,11 +1988,15 @@ bool v22_datapump_can_retry_600(struct dp *dp)
 {
 	struct v22_datapump *datapump = v22_from_dp(dp);
 
+	/* Only an answerer still holding its unscrambled mark has ignored our
+	 * S1 and scrambled ones. One that has left the mark answered them, and
+	 * a missed reply comes again with its retrain (V.22bis 6.4). */
 	return datapump != NULL && datapump->originator &&
 		datapump_uses_v22bis(datapump) &&
 		datapump->training_state == V22_TRAINING_WAIT_SCRAMBLED_MARK &&
 		datapump->rate_signal_wait_samples >=
 			V22BIS_RATE_REPLY_WAIT_SAMPLES &&
+		datapump->answer_mark.tone_present &&
 		!v22_datapump_has_peer(dp);
 }
 
