@@ -16,12 +16,22 @@ enum {
 	V8_ANSAM_REVERSAL_SAMPLES =
 		V8_ANSAM_SAMPLE_RATE * 450 / 1000,
 	V8_ANSAM_BLOCK_SAMPLES = V8_LINE_BLOCK_SAMPLES,
-	/* Te, from the recognition of ANSam to CM: half a second, the least V.8
-	 * allows (8.1.1), plus the 30 ms receiver margin. Answerers end ANSam two
-	 * to three seconds after they start it, often with a gap half a second
-	 * in, and give up on V.8 if they have not read two CMs by then. */
+	/* The silence before CM. V.8 (8.1.1) counts its Te, at least half a
+	 * second, from the detection of ANSam, and says ANSam lasts about five
+	 * seconds. Answerers in the field end it two to three seconds after
+	 * they start it, often with a gap half a second in, and give up on V.8
+	 * if they have not read two CMs by then: on a recorded call the tone
+	 * lasted 2.2 s with a 0.3 s gap, and a CM that began 1.6 s into it came
+	 * too late. So, short of V.8, the half second (plus the 30 ms receiver
+	 * margin) is counted here from where the tone that turns out to be
+	 * ANSam was found, so that the tone has had the line to itself that
+	 * long, and CM also waits V8_ANSAM_CONFIRMED_GUARD_BLOCKS after the
+	 * envelope was measured, however late that was. */
 	V8_ANSAM_POST_DETECT_DWELL_BLOCKS =
 		V8_ANSAM_SAMPLE_RATE / V8_ANSAM_BLOCK_SAMPLES / 2 + 60,
+	/* 150 ms. */
+	V8_ANSAM_CONFIRMED_GUARD_BLOCKS =
+		V8_ANSAM_SAMPLE_RATE / V8_ANSAM_BLOCK_SAMPLES * 3 / 20,
 	/* V.92 Quick Connect asks for ANSam lasting a second: before QC1, and
 	 * after it, where it declines. */
 	V8_ANSAM_CONTINUED_DWELL_BLOCKS =
@@ -84,6 +94,8 @@ struct v8_ansam_detector {
 	uint16_t signal_ref_gain;
 	uint16_t signal_stable_time;
 	uint16_t dwell_blocks;
+	/* Blocks since the envelope was measured, up to the guard. */
+	uint16_t confirmed_blocks;
 	uint8_t carrier_loss_blocks;
 	uint16_t modulation_energy;
 	enum v8_ansam_detector_stage stage;

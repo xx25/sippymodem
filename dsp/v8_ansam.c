@@ -142,6 +142,9 @@ bool v8_ansam_detector_is_valid(
 		    V8_ANSAM_SIGNAL_STABILITY_SAMPLES ||
 	    detector->signal_timer % V8_ANSAM_BLOCK_SAMPLES != 0 ||
 	    detector->carrier_loss_blocks >= V8_ANSAM_CARRIER_LOSS_BLOCKS ||
+	    detector->confirmed_blocks > V8_ANSAM_CONFIRMED_GUARD_BLOCKS ||
+	    (detector->confirmed_blocks != 0 &&
+	     (!detector->envelope_confirmed || detector->continued)) ||
 	    detector->signal_ref_gain == 0 ||
 	    (int16_t)detector->signal_ref_gain <= 0 ||
 	    detector->tone.warmup_count > V8_ANSAM_TONE_WARMUP_BLOCKS ||
@@ -401,9 +404,11 @@ static bool process_block(
 	/* Until the envelope is measured, or throughout if the tone has to
 	 * continue, losing the carrier starts over. */
 	const bool carrier_needed = detector->continued || !detector->envelope_confirmed;
+	const bool was_confirmed = detector->envelope_confirmed;
 
 	if (block->gain_reset && stage == V8_ANSAM_WAIT_MODULATION && carrier_needed) {
 		detector->envelope_confirmed = false;
+		detector->confirmed_blocks = 0;
 		detector->stage = V8_ANSAM_WAIT_CARRIER;
 		detector->carrier_loss_blocks = 0;
 		detector->modulation_energy = 0;
@@ -429,6 +434,7 @@ static bool process_block(
 				return false;
 			detector->stage = V8_ANSAM_WAIT_MODULATION;
 			detector->dwell_blocks = 0;
+			detector->confirmed_blocks = 0;
 			detector->modulation_energy = 0;
 			detector->modulation = (struct v8_ansam_dft){ 0 };
 		}
@@ -459,15 +465,24 @@ static bool process_block(
 				modulation_energy(&detector->modulation);
 			detector->envelope_confirmed = detector->modulation_energy >
 				V8_ANSAM_MODULATION_ENERGY_THRESHOLD;
-			/* Te runs from recognition, which happens once; a tone that
-			 * has to last is timed from its start. */
-			if (!detector->continued && detector->envelope_confirmed)
-				detector->dwell_blocks = 0;
+			/* The wait before CM and the time a tone has to last both
+			 * run from where the carrier was found: see
+			 * V8_ANSAM_POST_DETECT_DWELL_BLOCKS. */
+			if (!detector->envelope_confirmed)
+				detector->confirmed_blocks = 0;
 		}
 	}
 	if (detector->dwell_blocks <= dwell)
 		detector->dwell_blocks++;
-	if (!detector->envelope_confirmed || detector->dwell_blocks <= dwell)
+	/* A tone that has to last is timed as a whole. Otherwise CM does not
+	 * follow the measurement at once, however long the tone had been on:
+	 * the guard is counted in the blocks after the one that measured. */
+	if (!detector->continued && was_confirmed && detector->envelope_confirmed &&
+	    detector->confirmed_blocks < V8_ANSAM_CONFIRMED_GUARD_BLOCKS)
+		detector->confirmed_blocks++;
+	if (!detector->envelope_confirmed || detector->dwell_blocks <= dwell ||
+	    (!detector->continued &&
+	     detector->confirmed_blocks < V8_ANSAM_CONFIRMED_GUARD_BLOCKS))
 		return true;
 	if (v8_line_conditioner_set_gain_mode(
 		    conditioner, V8_LINE_GAIN_FROZEN) !=

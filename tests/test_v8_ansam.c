@@ -218,7 +218,7 @@ static bool detect_generated(enum test_codec codec)
 		}
 		total += ARRAY_LENGTH(samples);
 	}
-	CHECK(blocked_detected && sample_detected && detection_sample == 8486 &&
+	CHECK(blocked_detected && sample_detected && detection_sample == 5446 &&
 	      memcmp(&blocked, &samplewise, sizeof(blocked)) == 0 &&
 	      v8_line_states_equal(&blocked_line, &samplewise_line) &&
 	      blocked.stage == V8_ANSAM_DETECTED &&
@@ -446,6 +446,62 @@ static bool test_gain_stability(void)
 	return true;
 }
 
+/* CM is free at the later of two moments: half a second (and the receiver
+ * margin) after the tone was found, and 150 ms after its envelope was
+ * measured, also when the tone had long been on the line as a plain one
+ * before its modulation began. On a tone at the usual level the gain has to
+ * settle first and the envelope's moment is the later; on a loud one that
+ * needs no gain change it is the carrier's. */
+static bool test_wait_after_recognition(void)
+{
+	static const struct {
+		double amplitude;
+		unsigned modulated_from_ms;
+		bool carrier_last;
+	} cases[] = {
+		{ 4600., 0, false }, { 4600., 200, false }, { 4600., 700, false },
+		{ 4600., 1500, false }, { 9000., 0, true },
+	};
+
+	for (size_t index = 0; index < ARRAY_LENGTH(cases); ++index) {
+		struct v8_ansam_detector detector;
+		struct v8_line_conditioner line;
+		size_t found = 0, confirmed = 0, detection = 0;
+
+		CHECK(v8_ansam_detector_init(&detector) == V8_ANSAM_OK &&
+		      v8_line_conditioner_init(&line, V8_CALLING_STATION) ==
+			      V8_LINE_CONDITIONER_OK, "wait fixture");
+		for (size_t n = 0; n < 4u * V8_ANSAM_SAMPLE_RATE && detection == 0; ++n) {
+			double time = (double)n / V8_ANSAM_SAMPLE_RATE;
+			double envelope = 1.0 + (time * 1000. >= cases[index].modulated_from_ms ? 0.2 : 0.0) *
+				cos(TEST_TWO_PI * 15.0 * time);
+			int16_t sample = codec_round_trip((int16_t)lround(cases[index].amplitude * envelope *
+				sin(TEST_TWO_PI * 2100.0 * time)), TEST_PCMA);
+			bool detected;
+
+			CHECK(v8_ansam_detect(&detector, &line, &sample, 1, &detected) ==
+				      V8_ANSAM_OK, "wait detection failed");
+			if (detector.stage == V8_ANSAM_WAIT_MODULATION && found == 0)
+				found = n + 1;
+			if (detector.envelope_confirmed && confirmed == 0)
+				confirmed = n + 1;
+			if (detected)
+				detection = n + 1;
+		}
+		size_t by_carrier = found + (V8_ANSAM_POST_DETECT_DWELL_BLOCKS + 1u) * V8_ANSAM_BLOCK_SAMPLES;
+		size_t by_envelope = confirmed + V8_ANSAM_CONFIRMED_GUARD_BLOCKS * V8_ANSAM_BLOCK_SAMPLES;
+		size_t due = by_carrier > by_envelope ? by_carrier : by_envelope;
+
+		CHECK(found != 0 && confirmed > found && detection == due &&
+		      (by_carrier > by_envelope) == cases[index].carrier_last,
+		      "level %.0f, modulation from %u ms: tone found at %zu, envelope measured at %zu, "
+		      "CM free at %zu, due %zu by the %s",
+		      cases[index].amplitude, cases[index].modulated_from_ms, found, confirmed,
+		      detection, due, by_carrier > by_envelope ? "carrier" : "envelope");
+	}
+	return true;
+}
+
 static bool test_interrupted_carrier(void)
 {
 	static const struct {
@@ -457,12 +513,16 @@ static bool test_interrupted_carrier(void)
 		/* Too short a burst to measure the envelope proves nothing. */
 		{ "silence", 2400, 24000, 0, 0, 0 },
 		{ "V.21 mark", 2400, 24000, 1850, 0, 0 },
-		{ "returning carrier", 2400, 8000, 0, 15500, 17500 },
-		{ "10 ms gap", 2400, 2480, 0, 8000, 9600 },
+		/* Te is counted from where the tone that is recognized was found:
+		 * the first burst does not count toward it. */
+		{ "returning carrier", 2400, 8000, 0, 13000, 14000 },
+		{ "10 ms gap", 2400, 2480, 0, 5300, 7000 },
 		/* Once ANSam is recognized, at about 4250, a gap or the tone's end
-		 * only leaves Te to run: CM must not wait for a second burst. */
-		{ "gap after recognition", 4400, 8200, 0, 8400, 8700 },
-		{ "end after recognition", 4400, 24000, 0, 8400, 8700 },
+		 * only leaves the rest of the wait to run, 150 ms: longer than the
+		 * 50 ms after which a tone still needed would count as lost, and CM
+		 * must not wait for a second burst. */
+		{ "gap after recognition", 4400, 8200, 0, 5300, 5600 },
+		{ "end after recognition", 4400, 24000, 0, 5300, 5600 },
 	};
 
 	for (enum test_codec codec = TEST_LINEAR; codec <= TEST_PCMA; ++codec) {
@@ -910,6 +970,7 @@ int main(void)
 		{ "envelope with channel flutter", test_envelope_with_channel_flutter },
 		{ "gain stability", test_gain_stability },
 		{ "interrupted carrier", test_interrupted_carrier },
+		{ "wait after recognition", test_wait_after_recognition },
 		{ "dropouts are not an envelope", test_dropouts_are_not_an_envelope },
 		{ "a recovering tone is not an envelope", test_recovery_is_not_an_envelope },
 		{ "continued ANSam", test_continued_ansam },
