@@ -6061,6 +6061,11 @@ enum v34_splice_kind {
 	 * seconds after the whole training that followed, the same cut again,
 	 * with the far end left to itself. */
 	V34_SPLICE_DEAF_TWICE,
+	/* No splice. Something in the network takes our echo away: whenever
+	 * we begin to send after a pause it comes back whole, 14 dB lower once
+	 * that has heard us for 0.45 s, and not at all after 0.85 s. Measured
+	 * on calls to 2:5020/2123 on 2026-12-19. */
+	V34_SPLICE_ECHO_TAKEN,
 };
 
 enum { V34_SPLICE_RING = 8192 };
@@ -6073,6 +6078,10 @@ struct v34_splice_channel {
 	int forward, reverse, echo_extra, hybrid, far_extra;
 	int echo_gain_q15;
 	int far_gain_q15;
+	/* A canceller in the network: samples of ours it lets back whole, and
+	 * samples after which it lets nothing back. Zero: the echo stays. */
+	unsigned echo_fade_samples, echo_mute_samples;
+	unsigned echo_talk, echo_pause;
 	/* The far signal through a Hilbert pair, rotated by this angle. */
 	bool rotate;
 	double rotate_cos, rotate_sin;
@@ -6127,8 +6136,22 @@ static bool splice_deliver(struct v34_splice_channel *ch,
 			ch->noise = ch->noise * 1664525u + 1013904223u;
 			far_rx = (int16_t)((int32_t)(ch->noise >> 18) - 8192);
 		}
-		ch->echo_source[n % V34_SPLICE_RING] =
-			splice_ring(ch->ours, n, ch->forward + ch->echo_extra);
+		int16_t echoed = splice_ring(ch->ours, n, ch->forward + ch->echo_extra);
+		if (ch->echo_fade_samples != 0) {
+			if (echoed > -64 && echoed < 64) {
+				if (ch->echo_pause < 400u && ++ch->echo_pause == 400u)
+					ch->echo_talk = 0;
+			} else {
+				ch->echo_pause = 0;
+			}
+			if (ch->echo_pause < 400u && ch->echo_talk < UINT_MAX)
+				ch->echo_talk++;
+			if (ch->echo_talk > ch->echo_mute_samples)
+				echoed = 0;
+			else if (ch->echo_talk > ch->echo_fade_samples)
+				echoed = (int16_t)(echoed / 5);
+		}
+		ch->echo_source[n % V34_SPLICE_RING] = echoed;
 		int32_t ours_rx = (int32_t)lrint(splice_far_sample(ch, n)) * ch->far_gain_q15 / 32768 +
 			(int32_t)splice_ring(ch->echo_source, n, ch->reverse + ch->hybrid) *
 			ch->echo_gain_q15 / 32768;
@@ -6185,6 +6208,8 @@ struct v34_splice_result {
 	unsigned resyncs, resync_fails;
 	/* The symbol rate our side sends at when the case ends. */
 	double tx_baud;
+	/* The bit rates our side sends and receives at when the case ends. */
+	unsigned tx_bps, rx_bps;
 	/* Bytes that arrived after a second step, to us and to the far end. */
 	uint64_t again_us, again_far;
 	/* What our side had already counted when the fault was applied. */
@@ -6221,7 +6246,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	struct integration_endpoint *caller_endpoint,
 	struct integration_endpoint *answerer_endpoint)
 {
-	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train", "deafen", "far-only", "echo-twice", "deaf-still", "deaf-far-retrain", "deaf-polling", "deaf-twice" };
+	static const char *const names[] = { "none", "echo-only", "forward", "reverse", "burst", "level", "peer-retrain", "phase", "train", "deafen", "far-only", "echo-twice", "deaf-still", "deaf-far-retrain", "deaf-polling", "deaf-twice", "echo-taken" };
 	const enum media_codec codec = MEDIA_CODEC_PCMA;
 #define caller (*caller_endpoint)
 #define answerer (*answerer_endpoint)
@@ -6234,6 +6259,12 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 	ch.far_gain_q15 = 32768;
 	const char *floor_text = getenv("V34_SPLICE_FLOOR");
 	ch.floor = floor_text != NULL ? atoi(floor_text) : 0;
+	if (kind == V34_SPLICE_ECHO_TAKEN) {
+		const char *fade = getenv("V34_SPLICE_ECHO_FADE_MS");
+		const char *mute = getenv("V34_SPLICE_ECHO_MUTE_MS");
+		ch.echo_fade_samples = (unsigned)(fade != NULL ? atoi(fade) : 450) * 8u;
+		ch.echo_mute_samples = (unsigned)(mute != NULL ? atoi(mute) : 850) * 8u;
+	}
 	if (kind == V34_SPLICE_PHASE) {
 		/* Same path delay before and after the hit: the filter adds its
 		 * half-length, the channel gives it back. */
@@ -6423,6 +6454,7 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 				far_deaf = true;
 				break;
 			case V34_SPLICE_REVERSE: ch.reverse += step; break;
+			case V34_SPLICE_ECHO_TAKEN: break;
 			case V34_SPLICE_BURST:
 			case V34_SPLICE_TRAIN: ch.burst_samples = 160; break;
 			case V34_SPLICE_LEVEL: ch.far_gain_q15 = 16423; break;
@@ -6465,6 +6497,8 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 		.repoll_probe = repoll_probe,
 		.resync_fails = answerer.modem->diag.resync_fails,
 		.tx_baud = datapump_get_link_rates(answerer.modem->dp).transmit_baud,
+		.tx_bps = datapump_get_link_rates(answerer.modem->dp).transmit_bps,
+		.rx_bps = datapump_get_link_rates(answerer.modem->dp).receive_bps,
 		.again_us = stepped_again ? arrived[0] - arrived_at_again[0] : 0,
 		.again_far = stepped_again ? arrived[1] - arrived_at_again[1] : 0,
 		.rx_cuts_us = answerer.modem->diag.rx_cuts,
@@ -6481,11 +6515,12 @@ static bool splice_case_call(enum v34_splice_kind kind, int step, const char *ms
 			modem_is_online(caller.modem, DP_V34),
 	};
 	fprintf(stderr, "\n[ SPLICE ] %s %+d echo %.1f dB outage_ms=%u/%u retrains us=%u far=%u "
-		"splices=%u fails=%u rx_cuts=%u/%u online=%d arrived %" PRIu64 "/%" PRIu64 " corrupt %lu/%lu\n",
+		"splices=%u fails=%u rx_cuts=%u/%u online=%d arrived %" PRIu64 "/%" PRIu64 " corrupt %lu/%lu "
+		"rates %u/%u\n",
 		names[kind], step, echo_db, out->outage_ms, out->outage_far_ms,
 		out->retrains_us, out->retrains_far,
 		out->splices, out->splice_fails, out->rx_cuts_us, out->rx_cuts_far, out->online, out->arrived_us, out->arrived_far,
-		out->corrupt_us, out->corrupt_far);
+		out->corrupt_us, out->corrupt_far, out->tx_bps, out->rx_bps);
 	return true;
 #undef caller
 #undef answerer
@@ -6530,12 +6565,12 @@ static bool run_v34_splice_study(void)
 		}
 	}
 	unsigned ran = 0;
-	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_DEAF_TWICE; ++kind) {
+	for (int kind = V34_SPLICE_NONE; kind <= V34_SPLICE_ECHO_TAKEN; ++kind) {
 		if (kinds[0] != '\0' && !strchr(kinds, kind < 10 ? '0' + kind : 'a' + kind - 10))
 			continue;
 		ran++;
 		for (unsigned i = 0; i < step_count; ++i) {
-			if ((kind == V34_SPLICE_NONE ||
+			if ((kind == V34_SPLICE_NONE || kind == V34_SPLICE_ECHO_TAKEN ||
 			     (kind >= V34_SPLICE_BURST && kind < V34_SPLICE_PHASE)) && i)
 				continue;
 			struct v34_splice_result result;
@@ -6544,7 +6579,7 @@ static bool run_v34_splice_study(void)
 				return false;
 		}
 	}
-	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-9, a-f)", kinds);
+	CHECK(ran != 0, "V34_SPLICE_STUDY=%s names no splice kind (0-9, a-g)", kinds);
 	return true;
 }
 
@@ -6762,6 +6797,21 @@ static bool run_v34_splice_suite(void)
 	      result.tx_baud, result.again_us, result.again_far, result.corrupt_us,
 	      result.corrupt_far);
 	fprintf(stderr, "[       OK ] V.34 data mode recovers a second cut by the resync alone at 3200 baud\n");
+	/* Something in the network takes our echo away half a second after we
+	 * begin to send. An echo model fitted in that half second and kept
+	 * would take out of the received signal what is no longer in it: the
+	 * call then trained to 12000 bit/s on a line that carries 33600. */
+	if (!run_v34_splice_case(V34_SPLICE_ECHO_TAKEN, 0, "AT+MS=34,0,2400,33600\r",
+			-16.5, 15u, &result))
+		return false;
+	CHECK(result.online && result.retrains_us == 0 && result.retrains_far == 0 &&
+	      result.rx_bps >= 31200u && result.tx_bps >= 31200u &&
+	      result.corrupt_us == 0 && result.corrupt_far == 0 &&
+	      result.locked_us && result.locked_far,
+	      "echo taken away by the network: online=%d retrains %u/%u rates %u/%u corrupt %lu/%lu",
+	      result.online, result.retrains_us, result.retrains_far, result.tx_bps,
+	      result.rx_bps, result.corrupt_us, result.corrupt_far);
+	fprintf(stderr, "[       OK ] V.34 does not keep a model of an echo the network takes away\n");
 	return true;
 }
 

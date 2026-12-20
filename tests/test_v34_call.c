@@ -1046,7 +1046,9 @@ static bool test_fast_echo_delay_step(void)
 			/* The longer tracker takes over 4500 samples on these streams.
 			 * Quicker correction avoids all errors in the mu-law 28.8k case. */
 			CHECK(law != 0 || rate != 0 || caller.receive_errors == 0,
-			      "fast recovery did not preserve the known 28.8k bit stream");
+			      "fast recovery did not preserve the known 28.8k bit stream: "
+			      "%u errors, return followed after %u samples",
+			      (unsigned)caller.receive_errors, recovered);
 			caller.allow_receive_errors = false;
 			for (unsigned i = 0; i < 4000; ++i) {
 				struct v34_call_observation c, a;

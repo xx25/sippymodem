@@ -275,6 +275,78 @@ training signal (call test, returns at 600, 675 and 746 ms).
 In `v34-rx-select` a `metric` near 90 with `rtd_ms` above 600 says the far
 echo is being cancelled; near 900 it is not.
 
+## An echo that the network takes away
+
+The model is fitted once, to the return of our own Phase 3 signal, and frozen
+when that ends. On some lines something in the network removes the echo
+while we still send it. Five calls to one Moscow number on 2026-12-19 all
+showed the same course, counted from the moment our Phase 3 signal began to
+come back: the return 12 dB under what we sent for the first 0.45 s, 14 dB
+lower from then, and nothing at all from 0.85 s on. Our training signal
+ended as soon as the model qualified, which on three of those calls was 0.65
+to 0.70 s after we began to send it, or about 0.5 s into the return (the
+round trip was 165 to 175 ms): the model had been fitted to the first
+stretch and was frozen on an echo that was going. In data it took out of
+the received signal an echo that was no longer in it. Those calls received
+at 14 400 and 16 800 bit/s, `metric` 1083 to 1734. On the other two the
+model just missed qualifying, the training signal ran to its limit, nothing
+was taken out, and they received at 26 400 and 33 600 with `metric` 37 and
+44. The line probe sees none of this: the far modem's probe tones arrive
+flat and quiet on that line.
+
+So in V.34 a model of a strong return is followed through the rest of the
+training signal in blocks of 50 ms, each input compared with what the model
+predicted before it was fitted to that input. While the return is the one
+it was fitted to, taking the prediction out takes energy out. When the
+return falls away the prediction is of what has gone and adds energy
+instead. The first such block sets the model aside, as the monitor in data
+mode would: data mode then leaves it unused unless that monitor finds the
+return again. A second such block in a row drops the model, and fitting
+starts again on what is there now. A block in which the model predicts next
+to nothing counts as neither. Our training signal ends on a model only after
+six blocks that say something have lost nothing, one after the other: 0.3 s
+later than before. Strong means
+taps whose power is at least 1/160, a return about 22 dB under what we
+send. Once a return has fallen away on a call, every later model on that
+call has to hold in the same way, strong or not, through later trainings
+too. The V.90 and V.92 code shares the echo model and does not ask for any
+of this.
+
+The 0.3 s serve a second purpose. The fit of a strong return is still
+gaining when it first qualifies, and what it has not yet taken out stays in
+the received signal as noise. Bench, a steady echo, the rate we receive at
+with `metric`, before and after:
+
+| Echo under our signal | 3429 baud | 3200 baud |
+| --- | --- | --- |
+| 12 dB | 21 600 (489) to 28 800 (86) | 21 600 (411) to 28 800 (85) |
+| 14 dB | 24 000 (322) to 31 200 (81) | 21 600 (272) to 28 800 (77) |
+| 16.5 dB | 26 400 (192) to 31 200 (74) | 24 000 (194) to 28 800 (76) |
+| 20 dB | 26 400 (141) to 31 200 (75) | 26 400 (127) to 28 800 (74) |
+
+A model of a weaker return is taken as before, the moment it qualifies. Left
+frozen on an echo that has gone it costs little, the longer fit gains it
+nothing, and with the longer training signal the splice guard found a moved
+weak echo at its first try less often on the bench (3200 baud, echo 27 to 36
+dB down: within a second in 16 of 40 cases against 33 of 40; no data lost
+either way). Why is not known.
+
+Bench case `g` (`V34_SPLICE_STUDY=g`, see [Testing](testing.md)) is a line
+whose echo is taken away: without this the call trains to 12 000 bit/s
+toward us, with it to the line's full rate at every echo level from 8 to
+33 dB down.
+
+What this does not catch: an echo that goes after the last block that was
+completed before our training signal ends (a block may still come out even
+when the echo went in its second half, so up to some 60 ms before the end;
+and a model that qualifies just before the limit of the training signal is
+used without any block); one that fades slowly enough for the fit to
+follow it down; and a model that is being kept in use while a better window
+is still fitting (the hand-over of the delay scan), which is not followed.
+The check in data mode is unchanged; it works on short windows and does not
+see a model whose echo has gone under the far modem's signal in time for
+the choice of rate.
+
 ## A call must not wait for memory
 
 None of the above helps if our own audio leaves late. Left alone, the thread

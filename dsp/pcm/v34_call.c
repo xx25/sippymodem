@@ -26,13 +26,16 @@ static enum v34_call_result phase3_result(
  * seconds before, and 9 ms later again in data. */
 static const uint32_t ECHO_RETURN_ALLOWANCE_SAMPLES = 100u * 8u;
 
-static bool initialize_echo(struct pcm_host_echo *echo)
+static bool initialize_echo(struct pcm_host_echo *echo, bool return_fell)
 {
 	/* Preserve near-return coverage. The shared scan independently locates
 	 * delayed returns; peer ranging determines the training deadline and
-	 * how far that scan must reach. */
+	 * how far that scan must reach. The model is followed through our
+	 * training signal once it has qualified; return_fell carries over what
+	 * an earlier training of this call saw the line do. */
 	return pcm_host_echo_init(echo) == PCM_HOST_ECHO_OK &&
-	       pcm_host_echo_seed_window_delay(echo, 1u) == PCM_HOST_ECHO_OK;
+	       pcm_host_echo_seed_window_delay(echo, 1u) == PCM_HOST_ECHO_OK &&
+	       pcm_host_echo_follow_return(echo, return_fell) == PCM_HOST_ECHO_OK;
 }
 
 /* That scan ends 700 ms out, and a far return comes back one round trip
@@ -158,8 +161,13 @@ static bool echo_training_can_finish(const struct v34_call *call)
 	if (transmit->phase3.stage != V34_PHASE3_TRANSMITTER_TRN ||
 	    transmit->phase3.trn_symbols < V34_TRAINING_SEQUENCE_MIN_SYMBOLS)
 		return false;
+	/* A model that qualified is trained on until the return has gone on
+	 * matching it: on some lines the network takes the echo away half a
+	 * second after we begin to send, and a model frozen before that would
+	 * take out of the received signal an echo that is no longer in it. */
 	if (pcm_host_echo_is_ready(&call->echo))
-		return !pcm_host_echo_has_weak_margin(&call->echo);
+		return !pcm_host_echo_has_weak_margin(&call->echo) &&
+		       pcm_host_echo_is_settled(&call->echo);
 	profile = &transmit->line.profile;
 	minimum_samples = ((uint64_t)V34_TRAINING_SEQUENCE_MIN_SYMBOLS *
 		V34_PHASE2_SAMPLE_RATE * profile->symbol_rate_denominator +
@@ -359,7 +367,7 @@ enum v34_call_result v34_call_init(
 	if (v34_full_retrain_init(
 		    &initialized.retrain,
 		    configuration->local_role) != V34_PHASE2_TONE_OK ||
-	    !initialize_echo(&initialized.echo))
+	    !initialize_echo(&initialized.echo, false))
 		return V34_CALL_INVALID_ARGUMENT;
 	if (!v34_call_is_valid(&initialized))
 		return V34_CALL_NUMERIC_FAILURE;
@@ -418,7 +426,7 @@ enum v34_call_result v34_call_init_from_phase2(
 	if (v34_full_retrain_init(
 		    &initialized.retrain, initialized.local_role) !=
 		    V34_PHASE2_TONE_OK ||
-	    !initialize_echo(&initialized.echo) ||
+	    !initialize_echo(&initialized.echo, false) ||
 	    !cover_measured_echo_delay(
 		    &initialized.echo, initialized.round_trip_delay_samples))
 		return V34_CALL_NUMERIC_FAILURE;
@@ -466,7 +474,7 @@ static enum v34_call_result begin_retrain(
 		return V34_CALL_INVALID_STATE;
 	if (v34_full_retrain_begin_response(
 		    &next.retrain, retain_peer_tone) != V34_PHASE2_TONE_OK ||
-	    !initialize_echo(&next.echo))
+	    !initialize_echo(&next.echo, pcm_host_echo_return_fell(&next.echo)))
 		return V34_CALL_NUMERIC_FAILURE;
 	next.retrain_active = true;
 	next.echo_quiet_samples = 0;

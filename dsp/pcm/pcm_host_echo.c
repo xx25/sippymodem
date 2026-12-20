@@ -38,6 +38,9 @@ struct training_step {
 	int64_t prediction_cross_energy;
 	uint32_t train_samples;
 	uint16_t train_peak;
+	/* For the block that follows a qualified model: this input's share. */
+	double settle_gain;
+	double settle_prediction;
 	bool available;
 };
 
@@ -71,6 +74,16 @@ static bool header_is_valid(const struct pcm_host_echo *echo)
 	    (echo->filter_ready || !echo->delay_acquired ||
 	     echo->retained_delay_samples > PCM_ECHO_REFERENCE_MAX_WINDOW_DELAY_SAMPLES ||
 	     echo->reference.fill < echo->retained_delay_samples + PCM_HOST_ECHO_FILTER_TAPS - 1u))
+		return false;
+	if (echo->settle_samples >= PCM_HOST_ECHO_SETTLE_BLOCK_SAMPLES ||
+	    !isfinite(echo->settle_gain) || !(echo->settle_prediction >= 0.0) ||
+	    !isfinite(echo->settle_prediction) ||
+	    (echo->settle_samples == 0 &&
+	     (echo->settle_gain != 0.0 || echo->settle_prediction != 0.0)) ||
+	    ((echo->settle_samples != 0 || echo->settled_blocks != 0 ||
+	      echo->settle_doubt || echo->strong_return) &&
+	     (!echo->follow_return || !echo->filter_ready)) ||
+	    (echo->return_fell && !echo->follow_return))
 		return false;
 	ready_min = echo->delay_acquired ?
 		PCM_HOST_ECHO_RETIMED_TRAIN_MIN_SAMPLES :
@@ -111,6 +124,12 @@ static enum pcm_host_echo_result restart_training(
 	echo->train_peak = 0;
 	echo->filter_ready = false;
 	echo->weak_margin = false;
+	echo->settle_gain = 0.0;
+	echo->settle_prediction = 0.0;
+	echo->settle_samples = 0;
+	echo->settled_blocks = 0;
+	echo->settle_doubt = false;
+	echo->strong_return = false;
 	/* A rejected window can contain the peer's preceding signal. Its
 	 * energy must not dilute later acquisition after the peer becomes quiet.
 	 * Retain TX history and the delay hypothesis, but restart both sets of
@@ -237,6 +256,34 @@ enum pcm_host_echo_result pcm_host_echo_seed_phase2_delay(
 bool pcm_host_echo_is_ready(const struct pcm_host_echo *echo)
 {
 	return header_is_valid(echo) && (echo->filter_ready || echo->retained_delay_samples);
+}
+
+enum pcm_host_echo_result pcm_host_echo_follow_return(
+	struct pcm_host_echo *echo, bool return_fell)
+{
+	if (!header_is_valid(echo))
+		return PCM_HOST_ECHO_INVALID_STATE;
+	if (!training_is_pristine(echo))
+		return PCM_HOST_ECHO_INVALID_STATE;
+	echo->follow_return = true;
+	echo->return_fell = return_fell;
+	return PCM_HOST_ECHO_OK;
+}
+
+bool pcm_host_echo_return_fell(const struct pcm_host_echo *echo)
+{
+	return header_is_valid(echo) && echo->return_fell;
+}
+
+bool pcm_host_echo_is_settled(const struct pcm_host_echo *echo)
+{
+	if (!pcm_host_echo_is_ready(echo))
+		return false;
+	if (!echo->follow_return)
+		return true;
+	return echo->filter_ready && !echo->settle_doubt &&
+	       ((!echo->strong_return && !echo->return_fell) ||
+		echo->settled_blocks >= PCM_HOST_ECHO_SETTLED_BLOCKS);
 }
 
 bool pcm_host_echo_has_weak_margin(const struct pcm_host_echo *echo)
@@ -411,6 +458,8 @@ static enum pcm_host_echo_result prepare_training_step(
 	step->error_energy = add_u64_saturating(
 		echo->error_energy,
 		double_square_u64((double)received_sample - post_estimate));
+	step->settle_gain = estimate * (2.0 * (double)received_sample - estimate);
+	step->settle_prediction = estimate * estimate;
 	step->train_samples = echo->train_samples == UINT32_MAX ? UINT32_MAX :
 		echo->train_samples + 1u;
 	step->train_peak = echo->train_peak;
@@ -482,6 +531,77 @@ static void maybe_mark_ready(struct pcm_host_echo *echo)
 	memset(echo->retained_coefficients, 0, sizeof(echo->retained_coefficients));
 }
 
+static bool taps_are_strong(const struct pcm_host_echo *echo)
+{
+	/* The taps' power is the return's power against what we send, where
+	 * what we send is flat over the band; near enough for this choice. */
+	double power = 0.0;
+
+	for (size_t tap = 0; tap < PCM_HOST_ECHO_FILTER_TAPS; ++tap)
+		power += (double)echo->coefficients[tap] *
+			 (double)echo->coefficients[tap];
+	return power * PCM_HOST_ECHO_STRONG_RETURN_DIVISOR >= 1.0;
+}
+
+/* Follow a qualified model through training, a block at a time. Each input y
+ * is compared with what the model predicted for it BEFORE it was fitted to
+ * that input, p, as for qualification: taking p out changes the energy by
+ * p*(p - 2y), so the block's sum of p*(2y - p) is what the model gains.
+ * While the return is the one the model was fitted to, that is positive,
+ * also when the window covers only part of the return. When the return falls
+ * away the prediction is of what has gone, and the sum is negative; the fit
+ * needs over a hundred milliseconds to follow, so two blocks in a row show
+ * it, whatever we were sending. One such block may be chance (something
+ * else on the line for a moment): it only sets the model aside. A block in
+ * which the model predicts next to nothing says nothing either way.
+ * False: this model predicts a return that is no longer on the line. */
+static bool settle_step(struct pcm_host_echo *echo)
+{
+	if (!echo->follow_return)
+		return true;
+	if (!echo->filter_ready) {
+		echo->settle_gain = 0.0;
+		echo->settle_prediction = 0.0;
+		echo->settle_samples = 0;
+		echo->settled_blocks = 0;
+		echo->settle_doubt = false;
+		echo->strong_return = false;
+		return true;
+	}
+	if (echo->settle_samples == 0) {
+		/* Just qualified. */
+		echo->strong_return = taps_are_strong(echo);
+		return true;
+	}
+	if (echo->settle_samples < PCM_HOST_ECHO_SETTLE_BLOCK_SAMPLES)
+		return true;
+	double gain = echo->settle_gain;
+	double prediction = echo->settle_prediction;
+
+	echo->settle_gain = 0.0;
+	echo->settle_prediction = 0.0;
+	echo->settle_samples = 0;
+	echo->strong_return = taps_are_strong(echo);
+	if (!(prediction >= (double)PCM_HOST_ECHO_SETTLE_BLOCK_SAMPLES *
+			    PCM_HOST_ECHO_READY_MIN_RMS * PCM_HOST_ECHO_READY_MIN_RMS))
+		return true;
+	if (gain < 0.0) {
+		if (echo->settle_doubt)
+			return false;
+		echo->settle_doubt = true;
+		echo->settled_blocks = 0;
+		echo->filter_suspended = true;
+		return true;
+	}
+	if (echo->settle_doubt) {
+		echo->settle_doubt = false;
+		echo->filter_suspended = false;
+	}
+	if (echo->settled_blocks < UINT8_MAX)
+		echo->settled_blocks++;
+	return true;
+}
+
 static bool scan_should_retime(
 	const struct pcm_host_echo *echo,
 	const struct pcm_echo_reference_scan_result *scan)
@@ -535,6 +655,13 @@ static void commit_training_step(
 	echo->prediction_cross_energy = step->prediction_cross_energy;
 	echo->train_samples = step->train_samples;
 	echo->train_peak = step->train_peak;
+	/* The model was ready before this input: the input belongs to the
+	 * block that follows it. */
+	if (echo->follow_return && echo->filter_ready) {
+		echo->settle_gain += step->settle_gain;
+		echo->settle_prediction += step->settle_prediction;
+		echo->settle_samples++;
+	}
 }
 
 static enum pcm_host_echo_result position_active_model(
@@ -554,6 +681,12 @@ static enum pcm_host_echo_result position_active_model(
 			return PCM_HOST_ECHO_INVALID_STATE;
 	}
 	echo->filter_suspended = false;
+	/* What a block had gathered was about the model where it stood. */
+	echo->settle_gain = 0.0;
+	echo->settle_prediction = 0.0;
+	echo->settle_samples = 0;
+	echo->settled_blocks = 0;
+	echo->settle_doubt = false;
 	return PCM_HOST_ECHO_OK;
 }
 
@@ -709,6 +842,21 @@ static enum pcm_host_echo_result advance_reference(
 			if (training.available) {
 				commit_training_step(echo, &training);
 				maybe_mark_ready(echo);
+				/* The return this model was fitted to has gone or
+				 * changed: a model of it would take out of the
+				 * line what is no longer there. Fit again. */
+				if (!settle_step(echo)) {
+					echo->return_fell = true;
+					/* Set aside by the first such block; with
+					 * the model gone there is nothing left to
+					 * hold back. A retained one keeps its own. */
+					if (!echo->retained_delay_samples)
+						echo->filter_suspended = false;
+					if (restart_training(echo, pcm_echo_reference_current_delay(
+							&echo->reference)) != PCM_HOST_ECHO_OK)
+						return PCM_HOST_ECHO_INVALID_STATE;
+					goto push_reference;
+				}
 			}
 			if (reference_result ==
 				    PCM_ECHO_REFERENCE_SCAN_READY &&

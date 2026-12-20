@@ -713,6 +713,152 @@ static bool test_near_window_seed(void)
 	return true;
 }
 
+/* A canceller in the network takes the return away while we still train on
+ * it: 14 dB down from one sample on, and gone 0.4 s later, as measured on a
+ * line on 2026-12-19. A model that had qualified is set aside by the first
+ * block that loses energy by it and dropped by the second, and nothing is
+ * left ready when training ends. A return that stays keeps its model, which
+ * is settled six blocks after it qualified; the model of a weak return is
+ * settled when it qualifies. Where the return only drops and then stays, the
+ * weaker one qualifies in its turn and, weak or not, has to hold six blocks
+ * too: the line has shown what it does. An owner that does not ask for any
+ * of this gets none of it. */
+static bool test_return_taken_away(void)
+{
+	enum { STAYS, TAKEN, WEAK, DROPS, UNFOLLOWED, ROUNDS };
+	const uint32_t settle = PCM_HOST_ECHO_SETTLED_BLOCKS *
+		PCM_HOST_ECHO_SETTLE_BLOCK_SAMPLES;
+
+	for (unsigned round = 0; round < ROUNDS; ++round) {
+		struct pcm_host_echo echo;
+		size_t ready_at = 0, settled_at = 0, dropped_at = 0, again_at = 0;
+		size_t aside_at = 0, settled_again_at = 0;
+		const bool fades = round == TAKEN || round == DROPS || round == UNFOLLOWED;
+		int16_t cleaned;
+
+		CHECK(pcm_host_echo_init(&echo) == PCM_HOST_ECHO_OK,
+		      "fading-return echo owner did not initialize");
+		for (size_t index = 0; index < 400; ++index)
+			CHECK(echo_step(&echo, PCM_HOST_ECHO_BYPASS, index, 0, &cleaned),
+			      "fading-return history failed at %zu", index);
+		CHECK(pcm_host_echo_seed_window_delay(&echo, 1) == PCM_HOST_ECHO_OK &&
+		      (round == UNFOLLOWED ||
+		       pcm_host_echo_follow_return(&echo, false) == PCM_HOST_ECHO_OK) &&
+		      !pcm_host_echo_is_settled(&echo) && !pcm_host_echo_return_fell(&echo),
+		      "fading-return window was not seeded");
+		for (size_t index = 400; index < 20400; ++index) {
+			/* 12 dB under what we send; the weak round 33 dB. */
+			int16_t gain = round == WEAK ? 700 : 8000;
+
+			if (fades && ready_at != 0 && index >= ready_at + 500u)
+				gain = round != DROPS && index >= ready_at + 3700u ? 0 : 1600;
+			int16_t received = scale_q15(transmit_sample(index - 32u), gain);
+
+			CHECK(echo_step(&echo, PCM_HOST_ECHO_TRAIN, index, received, &cleaned) &&
+			      cleaned == received && pcm_host_echo_is_valid(&echo),
+			      "fading-return training failed at %zu", index);
+			if (ready_at == 0 && echo.filter_ready)
+				ready_at = index;
+			if (ready_at != 0 && dropped_at == 0 && aside_at == 0 &&
+			    echo.filter_suspended)
+				aside_at = index;
+			if (ready_at != 0 && dropped_at == 0 && !echo.filter_ready)
+				dropped_at = index;
+			if (dropped_at != 0 && again_at == 0 && echo.filter_ready)
+				again_at = index;
+			if (dropped_at == 0 && settled_at == 0 && pcm_host_echo_is_settled(&echo))
+				settled_at = index;
+			if (again_at != 0 && settled_again_at == 0 &&
+			    pcm_host_echo_is_settled(&echo))
+				settled_again_at = index;
+		}
+		CHECK(ready_at != 0, "return did not qualify: round %u", round);
+		if (round == TAKEN) {
+			/* The training signal can end between the two blocks. Fit
+			 * the same return again and stop on the first sample at
+			 * which the model is set aside: data mode gets the line
+			 * as it is, with nothing taken out of it. */
+			struct pcm_host_echo ending;
+			size_t index, ready = 0;
+
+			CHECK(pcm_host_echo_init(&ending) == PCM_HOST_ECHO_OK,
+			      "deadline echo owner did not initialize");
+			for (index = 0; index < 400; ++index)
+				CHECK(echo_step(&ending, PCM_HOST_ECHO_BYPASS, index, 0, &cleaned),
+				      "deadline history failed at %zu", index);
+			CHECK(pcm_host_echo_seed_window_delay(&ending, 1) == PCM_HOST_ECHO_OK &&
+			      pcm_host_echo_follow_return(&ending, false) == PCM_HOST_ECHO_OK,
+			      "deadline window was not seeded");
+			for (; index < 20400 && !ending.filter_suspended; ++index) {
+				int16_t gain = ready != 0 && index >= ready + 500u ? 0 : 8000;
+				int16_t received = scale_q15(transmit_sample(index - 32u), gain);
+
+				CHECK(echo_step(&ending, PCM_HOST_ECHO_TRAIN, index, received, &cleaned),
+				      "deadline training failed at %zu", index);
+				if (ready == 0 && ending.filter_ready)
+					ready = index;
+			}
+			CHECK(ready != 0 && ending.filter_suspended && ending.filter_ready &&
+			      !pcm_host_echo_is_settled(&ending) &&
+			      pcm_host_echo_active_delay_owned(&ending, PCM_HOST_ECHO_FILTER_DATA) == 0,
+			      "a model whose return had gone was not set aside");
+			for (size_t end = index + 400; index < end; ++index) {
+				int16_t received = remote_sample(index);
+
+				CHECK(echo_step(&ending, PCM_HOST_ECHO_FILTER_DATA, index, received,
+						&cleaned) && cleaned == received &&
+				      pcm_host_echo_is_valid(&ending),
+				      "a model set aside took something out of the line at %zu", index);
+			}
+		}
+		switch (round) {
+		case STAYS:
+			CHECK(dropped_at == 0 && aside_at == 0 && pcm_host_echo_is_ready(&echo) &&
+			      !pcm_host_echo_has_weak_margin(&echo) &&
+			      !pcm_host_echo_return_fell(&echo) &&
+			      settled_at >= ready_at + settle - 1u && settled_at <= ready_at + settle + 1u,
+			      "a steady return did not settle in six blocks: ready %zu, dropped %zu, settled %zu",
+			      ready_at, dropped_at, settled_at);
+			break;
+		case WEAK:
+			CHECK(dropped_at == 0 && pcm_host_echo_is_ready(&echo) &&
+			      settled_at == ready_at,
+			      "a weak return was made to wait: ready %zu, dropped %zu, settled %zu",
+			      ready_at, dropped_at, settled_at);
+			break;
+		case UNFOLLOWED:
+			CHECK(dropped_at == 0 && settled_at == ready_at && echo.filter_ready &&
+			      !pcm_host_echo_return_fell(&echo),
+			      "an owner that did not ask had its model followed: ready %zu, dropped %zu, settled %zu",
+			      ready_at, dropped_at, settled_at);
+			break;
+		case TAKEN:
+			CHECK(aside_at != 0 && aside_at < dropped_at &&
+			      dropped_at <= ready_at + 500u +
+				      3u * PCM_HOST_ECHO_SETTLE_BLOCK_SAMPLES &&
+			      settled_at == 0 && settled_again_at == 0 &&
+			      !pcm_host_echo_is_ready(&echo) &&
+			      !pcm_host_echo_is_settled(&echo) && !echo.filter_suspended &&
+			      pcm_host_echo_return_fell(&echo),
+			      "a model outlived its return: ready %zu, aside %zu, dropped %zu, "
+			      "settled %zu, again %zu, settled again %zu, ready now %d",
+			      ready_at, aside_at, dropped_at, settled_at, again_at,
+			      settled_again_at, pcm_host_echo_is_ready(&echo));
+			break;
+		default:
+			CHECK(aside_at != 0 && aside_at < dropped_at && settled_at == 0 &&
+			      again_at != 0 && pcm_host_echo_is_ready(&echo) &&
+			      pcm_host_echo_return_fell(&echo) && !echo.strong_return &&
+			      settled_again_at >= again_at + settle - 1u,
+			      "the weaker return that stayed was taken on trust: ready %zu, dropped %zu, "
+			      "again %zu, settled again %zu, strong %d",
+			      ready_at, dropped_at, again_at, settled_again_at, echo.strong_return);
+			break;
+		}
+	}
+	return true;
+}
+
 static bool test_negligible_return_does_not_qualify(void)
 {
 	struct pcm_host_echo echo;
@@ -1124,10 +1270,12 @@ static bool train_retained_echo(struct pcm_host_echo *echo, size_t *next)
 			index, input, &cleaned) && cleaned == input, "initial retained training failed");
 	}
 	CHECK(echo->filter_ready && !echo->weak_margin, "initial return did not qualify strongly");
+	CHECK(pcm_host_echo_is_settled(echo), "an unfollowed ready model was not settled");
 	for (; index < history + 16000u; ++index) {
 		int16_t input = retained_echo_sample(index, true), cleaned;
 		CHECK(echo_step(echo, PCM_HOST_ECHO_TRAIN, index, input, &cleaned) &&
-		      cleaned == input && pcm_host_echo_is_ready(echo),
+		      cleaned == input && pcm_host_echo_is_ready(echo) &&
+		      pcm_host_echo_is_settled(echo),
 		      "earlier return lost qualified cancellation");
 		if (echo->retained_delay_samples) {
 			CHECK(!echo->filter_ready && pcm_host_echo_has_weak_margin(echo),
@@ -1795,7 +1943,8 @@ int main(void)
 	    !test_prediction_energy_saturation() ||
 	    !test_long_delay_cancellation() || !test_far_return_cover() ||
 	    !test_held_tone_return() ||
-	    !test_near_window_seed() || !test_negligible_return_does_not_qualify() ||
+	    !test_near_window_seed() || !test_return_taken_away() ||
+	    !test_negligible_return_does_not_qualify() ||
 	    !test_runtime_model_confidence(false) ||
 	    !test_runtime_model_confidence(true) ||
 	    !test_phase2_delay_seed() ||

@@ -204,12 +204,14 @@ retrain, `7` phase hit, `8` bursts then an echo move, `9` far end left
 deaf, `a` cut toward us with the echo unmoved, `b` echo moves twice, `c`
 far end still deaf after the resync, `d` as `c` and the far end retrains
 by itself, `e` far end's link layer deaf while it polls on, `f` as `c` and
-the same cut again after the training. An empty value runs all of them.
+the same cut again after the training, `g` no cut, the network takes our
+echo away while we train. An empty value runs all of them.
 
 | Setting | Meaning |
 | --- | --- |
 | `V34_SPLICE_STEPS` | cut sizes in samples, comma separated; default `160,-160` |
 | `V34_SPLICE_ECHO_DB` | echo level; default `-16.5` |
+| `V34_SPLICE_ECHO_FADE_MS`, `V34_SPLICE_ECHO_MUTE_MS` | kind `g`: how long after we begin to send the echo drops by 14 dB, and when it goes altogether; default `450`, `850` |
 | `V34_SPLICE_MS` | the AT command that selects the modulation; default `AT+MS=34,0,2400,33600` |
 | `V34_SPLICE_FLOOR` | noise floor of the line |
 | `V34_SPLICE_DIAG` | print both modems' `diag` lines |

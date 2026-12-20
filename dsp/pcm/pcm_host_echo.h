@@ -30,6 +30,13 @@ enum {
 	PCM_HOST_ECHO_SCAN_INTERVAL_SAMPLES = 4,
 	PCM_HOST_ECHO_READY_MIN_PEAK = 64,
 	PCM_HOST_ECHO_READY_MIN_RMS = 32,
+	/* A model of a strong return is relied on once the return has gone on
+	 * matching it: block by block, for this many blocks in a row after it
+	 * qualified, 0.3 s. Strong: the taps' power is at least this fraction
+	 * of one, which for a flat transmit signal is a return 22 dB under it. */
+	PCM_HOST_ECHO_SETTLE_BLOCK_SAMPLES = PCM_ECHO_REFERENCE_SAMPLE_RATE / 20,
+	PCM_HOST_ECHO_SETTLED_BLOCKS = 6,
+	PCM_HOST_ECHO_STRONG_RETURN_DIVISOR = 160,
 
 };
 
@@ -70,6 +77,26 @@ struct pcm_host_echo {
 	bool filter_ready;
 	bool weak_margin;
 	bool filter_suspended;
+	/* The owner has this model followed through training once it has
+	 * qualified (pcm_host_echo_follow_return). All below is idle otherwise. */
+	bool follow_return;
+	/* The current block: what taking the prediction out has gained, the
+	 * prediction's own energy, and the training updates in it. Each
+	 * prediction is the one made before the model was fitted to that input. */
+	double settle_gain;
+	double settle_prediction;
+	uint16_t settle_samples;
+	/* Blocks in a row in which the model took energy out. */
+	uint8_t settled_blocks;
+	/* The last block lost energy by it: the model is set aside
+	 * (filter_suspended) and a second such block drops it. */
+	bool settle_doubt;
+	/* The model is of a strong return, as of the last block boundary. */
+	bool strong_return;
+	/* A return has fallen away under a model on this call: what comes
+	 * back here changes while we send, and no later model is taken on
+	 * trust either. */
+	bool return_fell;
 	struct echo_timing timing;
 };
 
@@ -109,6 +136,28 @@ enum pcm_host_echo_result pcm_host_echo_seed_phase2_delay(
 bool pcm_host_echo_is_valid(const struct pcm_host_echo *echo);
 bool pcm_host_echo_is_ready(const struct pcm_host_echo *echo);
 bool pcm_host_echo_has_weak_margin(const struct pcm_host_echo *echo);
+/* Have a qualified model followed through the rest of training, and say
+ * whether a return has already fallen away on this call (a model is fitted
+ * anew at every training of a call; what the line did to the last one is
+ * the owner's to carry over). After init, before training begins. Without
+ * this a model is never dropped in training and is settled when ready. */
+enum pcm_host_echo_result pcm_host_echo_follow_return(
+	struct pcm_host_echo *echo, bool return_fell);
+bool pcm_host_echo_return_fell(const struct pcm_host_echo *echo);
+
+/* Training may stop on this model. Of a strong return, that is when the
+ * model has gone on taking energy out of it since it qualified, for
+ * PCM_HOST_ECHO_SETTLED_BLOCKS blocks in a row. A block in which taking the
+ * prediction out loses energy sets the model aside, so that data mode does
+ * not use it unless its own monitor finds the return again; a second such
+ * block in a row drops it and fitting starts over. A canceller in the
+ * network that takes the echo away half a second after we begin to send
+ * does that. And the fit of a strong return is still gaining when it first
+ * qualifies. A model of a weak return is settled as soon as it is ready:
+ * left frozen on an echo that has gone it costs little, and the longer
+ * training does not help it. Once a return has fallen away on a call, every
+ * later model there has to hold like a strong one. */
+bool pcm_host_echo_is_settled(const struct pcm_host_echo *echo);
 /* Current acquisition window; FILTER can retain a previously qualified model. */
 uint32_t pcm_host_echo_window_delay_samples(
 	const struct pcm_host_echo *echo);
