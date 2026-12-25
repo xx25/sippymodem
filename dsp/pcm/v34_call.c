@@ -64,6 +64,16 @@ static uint32_t peer_j_wait_samples(const struct v34_call *call, uint32_t elapse
 		elapsed < budget ? budget - elapsed : 1u;
 }
 
+/* V.34 11.3.2.2.2: an answering station allows the caller's J 2600 ms and two
+ * round trips from the end of its own J. That covers what 11.3.1.1.6 gives
+ * the caller from the start of its MD to the end of its TRN, 2000 ms and two
+ * round trips. Callers on the live lines took about one second (102
+ * trainings recorded on 2026-12-24, the longest 2.0 s). */
+static uint32_t answerer_j_wait_samples(const struct v34_call *call)
+{
+	return 2600u * 8u + 2u * call->round_trip_delay_samples;
+}
+
 static enum v34_phase3_exchange_result initialize_phase3(
 	struct v34_call *call, const struct v34_phase3_profile *local,
 	const struct v34_phase3_profile *peer, int16_t gain)
@@ -315,11 +325,12 @@ bool v34_call_is_valid(const struct v34_call *call)
 		return false;
 	}
 	return child_valid && child_role == call->local_role &&
-	       call->peer_j_remaining_samples <=
-		       2800u * 8u + 2u * call->round_trip_delay_samples &&
 	       (call->peer_j_remaining_samples == 0u ||
-		(call->local_role == V34_CALLING_STATION &&
-		 call->stage == V34_CALL_PHASE3)) &&
+		(call->stage == V34_CALL_PHASE3 &&
+		 call->peer_j_remaining_samples <=
+			 (call->local_role == V34_CALLING_STATION ?
+				  2800u * 8u + 2u * call->round_trip_delay_samples :
+				  answerer_j_wait_samples(call)))) &&
 	       call->peer_s_remaining_samples <=
 		       PEER_S_WAIT_SAMPLES + call->round_trip_delay_samples &&
 	       (call->peer_s_remaining_samples == 0u ||
@@ -1072,17 +1083,33 @@ static enum v34_call_result sample_phase4(
 
 /* A caller may initiate full retrain during Phase 3 (11.3.2.1). Use
  * that alternative at the missing-J recovery horizon, sharing the normal
- * silence, Tone B and retained INFO0 path rather than waiting indefinitely. */
+ * silence, Tone B and retained INFO0 path rather than waiting indefinitely.
+ * An answering station has its own horizon, counted from where its J ends,
+ * and takes the same alternative (11.3.2.2) in place of the INFOMARKSa of
+ * 11.3.2.2.2. Without a limit it waited in the caller's training signal until
+ * the caller hung up: eleven calls to four lines between 20 and 24 December
+ * 2026, 26 to 32 s each, with time left for another training. */
 static bool peer_j_has_timed_out(
 	struct v34_call *call, const struct v34_call_observation *observation)
 {
+	uint32_t events;
+
 	if (observation->processed != V34_CALL_PHASE3)
 		return false;
-	if ((observation->events.phase3 &
-	     V34_PHASE3_EXCHANGE_EVENT_PEER_J_DETECTED) != 0)
+	events = observation->events.phase3;
+	if ((events & V34_PHASE3_EXCHANGE_EVENT_PEER_J_DETECTED) != 0) {
 		call->peer_j_remaining_samples = 0u;
-	return call->peer_j_remaining_samples != 0u &&
-	       --call->peer_j_remaining_samples == 0u;
+	} else if (call->local_role == V34_ANSWERING_STATION &&
+		   call->stage == V34_CALL_PHASE3 &&
+		   (events & V34_PHASE3_EXCHANGE_EVENT_TRANSMIT_STOPPED) != 0) {
+		call->peer_j_remaining_samples = answerer_j_wait_samples(call);
+		return false;
+	}
+	if (call->peer_j_remaining_samples == 0u ||
+	    --call->peer_j_remaining_samples != 0u)
+		return false;
+	call->missing_j_count++;
+	return true;
 }
 
 /* Bound each station's wait for S/S-bar from its first transmitted J:

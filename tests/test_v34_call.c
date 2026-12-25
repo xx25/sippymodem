@@ -3377,6 +3377,95 @@ static bool test_initial_j_recovery(void)
 	return true;
 }
 
+/* The answering station has heard the caller's S and PP and then nothing
+ * that it can take for J. It may not wait for the caller to hang up: 2600 ms
+ * and two round trips after its own J ended (V.34 11.3.2.2.2) the whole
+ * training starts over, and a J that does come in time ends the wait. */
+static bool test_answerer_j_recovery(void)
+{
+	const size_t delays[] = { LINE_DELAY_SAMPLES, 800u };
+
+	for (unsigned pcma = 0; pcma < 2; ++pcma) {
+		for (size_t d = 0; d < ARRAY_LENGTH(delays); ++d) {
+			for (unsigned erase = 0; erase < 2; ++erase) {
+				struct endpoint caller = { 0 }, answerer = { 0 };
+				struct channel channel = { .pcma = pcma, .delay_samples = delays[d] };
+				size_t peer_s = 0, j_ended = 0, peer_trn = 0, received_j = 0, recovered = 0;
+				size_t horizon = 0;
+
+				CHECK(endpoint_init(&caller, V34_CALLING_STATION) &&
+				      endpoint_init(&answerer, V34_ANSWERING_STATION),
+				      "answerer J endpoints did not initialize");
+				for (size_t sample = 1; sample < SAMPLE_LIMIT; ++sample) {
+					struct v34_call_observation observed[2];
+					int16_t input[2], output[2];
+
+					channel_receive(&channel, &input[0], &input[1]);
+					/* The caller's S and PP arrive whole; its training
+					 * signal and everything after it are lost on the way
+					 * until the answering station gives up waiting. */
+					if (erase && peer_trn) input[1] = 0;
+					note_peer_primary_delays(&caller, &answerer);
+					CHECK(endpoint_sample(&caller, input[0], supply_mapping_frame,
+						      &output[0], &observed[0]) &&
+					      endpoint_sample(&answerer, input[1], supply_mapping_frame,
+						      &output[1], &observed[1]),
+					      "answerer J sample failed at %zu law %u delay %zu", sample, pcma, delays[d]);
+					channel_transmit(&channel, output[0], output[1]);
+					if (observed[1].processed == V34_CALL_PHASE3 &&
+					    (observed[1].events.phase3 & V34_PHASE3_EXCHANGE_EVENT_PEER_S_DETECTED))
+						peer_s = sample;
+					if (!j_ended && observed[1].processed == V34_CALL_PHASE3 &&
+					    (observed[1].events.phase3 & V34_PHASE3_EXCHANGE_EVENT_TRANSMIT_STOPPED)) {
+						j_ended = sample;
+						horizon = sample + 2600u * 8u + 2u * answerer.call.round_trip_delay_samples;
+						CHECK(peer_s && answerer.call.peer_j_remaining_samples == horizon - sample,
+						      "answerer J deadline did not start where its own J ended");
+					}
+					if (!j_ended)
+						CHECK(answerer.call.peer_j_remaining_samples == 0u,
+						      "answerer J deadline ran before its own J ended");
+					if (observed[1].processed == V34_CALL_PHASE3 &&
+					    (observed[1].events.phase3 & V34_PHASE3_EXCHANGE_EVENT_PEER_PP_COMPLETE))
+						peer_trn = sample;
+					if (observed[1].processed == V34_CALL_PHASE3 &&
+					    (observed[1].events.phase3 & V34_PHASE3_EXCHANGE_EVENT_PEER_J_DETECTED)) {
+						received_j = sample;
+						CHECK(peer_trn && !erase, "erased J unexpectedly qualified");
+						CHECK(answerer.call.peer_j_remaining_samples == 0u,
+						      "received J did not cancel the answerer's deadline");
+					}
+					if (j_ended && !received_j &&
+					    answerer.call.stage == V34_CALL_RETRAIN_SILENCE)
+						recovered = sample;
+					if (recovered || received_j || (horizon && sample > horizon)) break;
+				}
+				CHECK(peer_s && j_ended && peer_trn && horizon &&
+				      (erase ? recovered == horizon && !received_j :
+					       received_j && received_j < horizon && !recovered),
+				      "answerer J recovery timing failed law %u delay %zu erased %u: "
+				      "S %zu own J ended %zu TRN %zu J %zu recovered %zu horizon %zu",
+				      pcma, delays[d], erase, peer_s, j_ended, peer_trn, received_j, recovered, horizon);
+				CHECK(answerer.call.missing_j_count == erase &&
+				      caller.call.missing_j_count == 0u,
+				      "missing J was not counted once on the answering station");
+				if (erase)
+					CHECK(answerer.call.retrain_active && !answerer.call.failed &&
+					      answerer.call.peer_j_remaining_samples == 0u &&
+					      answerer.call.peer_info0_stored &&
+					      answerer.call.round_trip_delay_stored,
+					      "answerer J recovery lost the call agreement");
+				CHECK(run_initialized_pair(&caller, &answerer, &channel),
+				      "answerer J control/recovery did not reach verified duplex data "
+				      "law %u delay %zu erased %u", pcma, delays[d], erase);
+				CHECK(answerer.call.missing_j_count == erase,
+				      "the training after a missing J missed it again");
+			}
+		}
+	}
+	return true;
+}
+
 static bool check_missing_s_recovery(enum v34_station_role role)
 {
 	const size_t delays[] = { LINE_DELAY_SAMPLES, 800u };
@@ -3868,6 +3957,7 @@ int main(void)
 		{ "late S qualification", test_late_s },
 		{ "bounded S confirmation", test_s_confirmation_deadline },
 		{ "initial J recovery", test_initial_j_recovery },
+		{ "answerer J recovery", test_answerer_j_recovery },
 		{ "missing S recovery", test_missing_s_recovery },
 		{ "bounded initial E exchange", test_initial_e_timeout },
 		{ "bounded online rate renegotiation", test_rate_renegotiation_timeout },

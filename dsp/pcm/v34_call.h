@@ -105,7 +105,13 @@ struct v34_call {
 	struct v34_phase3_exchange_configuration phase3_configuration;
 	struct v34_phase4_exchange_configuration phase4_configuration;
 	struct v34_full_retrain retrain;
+	/* What the peer still has for its J in Phase 3: a calling station
+	 * counts from the end of its INFO1c, an answering one from the end
+	 * of its own J. */
 	uint32_t peer_j_remaining_samples;
+	/* Diagnostics only: how often that ran out and the whole training
+	 * started over. */
+	uint32_t missing_j_count;
 	uint32_t peer_s_remaining_samples;
 	uint32_t phase4_e_remaining_samples;
 	/* What a resync still allows the peer for its answering S. */

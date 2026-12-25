@@ -247,6 +247,28 @@ after it are delivered as marks. Seen on every call to one such modem from
 London in December 2026; before the exception each of those calls spent a
 whole training on it, and the peer sometimes hung up instead.
 
+## A training signal without its J
+
+`v34-j-missing n= rtd_ms=` is written when the peer's J did not come within
+what Phase 3 allows it. The whole training starts over, with INFO0 and the
+measured round trip kept; `n` counts these since V.34 training began.
+
+A calling station allows 2800 ms and two round trips from the end of its
+INFO1c (V.34 11.3.2.1.1). An answering station allows 2600 ms and two round
+trips from the end of its own J, which it ends on hearing the caller's S
+(11.3.2.2.2). The standard has it send INFOMARKSa then; the whole training,
+which 11.3.2.2 also permits, is what is done here, as for a missing S.
+
+The answering station had no such limit until December 2026. Between 20 and
+24 December eleven calls to four answering lines heard the caller's S and PP
+and then waited for J for 26 to 32 s, until the caller hung up some 38 s after
+the answer: time enough for another training. Why J was not recognized on
+those calls is not known. A first Phase 3 does not listen for the retrain
+tone, so a caller that had given up on our S and begun its own retrain would
+have gone unheard; the limit ends that wait too. On the live lines about one
+second passes from the end of our J to the S we send once theirs is in (102
+trainings recorded at the PBX on 2026-12-24, the longest 2.0 s).
+
 ## The echo model on a long round trip
 
 The guard and the timeline repair work from the echo model, and the receive

@@ -265,6 +265,8 @@ struct v34_datapump {
 	bool pcm_retrain_pending;
 	struct v34_b1_note b1_note;
 	struct v34_peer_note peer_note;
+	/* How many of the call's missing J have been written to the log. */
+	uint32_t missing_j_logged;
 };
 
 static struct dp *create_v34(
@@ -2087,6 +2089,15 @@ static int process_v34(
 			datapump->call.stage == V34_CALL_PHASE4 &&
 			datapump->call.state.phase4.peer_mp_received ?
 				&datapump->call.state.phase4.peer_mp : NULL);
+	}
+	/* The peer's J did not come within what Phase 3 allows it: the call
+	 * layer has started the whole training over. */
+	if (datapump->missing_j_logged != datapump->call.missing_j_count) {
+		datapump->missing_j_logged = datapump->call.missing_j_count;
+		modem_diag(dp->modem, "v34-j-missing n=%u rtd_ms=%u",
+			(unsigned)datapump->missing_j_logged,
+			(unsigned)(datapump->call.round_trip_delay_samples *
+				1000u / MODEM_RATE));
 	}
 	if (datapump->pcm_restart != NULL &&
 	    datapump->call.stage == V34_CALL_RETRAIN_SILENCE) {
